@@ -91,8 +91,8 @@ Record chains from a running TWS or IB Gateway (read-only; see [docs/IBKR.md](do
 
 ```bash
 pip install -e ".[ibkr]"
-quantdesk capture SPY SPX:IND:CBOE --strikes 0.97 1.03 --dry-run   # expiries, contracts and time
-quantdesk capture SPY SPX:IND:CBOE --strikes 0.97 1.03
+quantdesk capture SPY SPX:IND:CBOE --dry-run   # expiries, contracts and time
+quantdesk capture SPY SPX:IND:CBOE
 ```
 
 ## Skills

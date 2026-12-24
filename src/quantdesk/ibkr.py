@@ -14,6 +14,10 @@ Limits of the source, and how they are kept:
 - bid and ask come without a time, only the last trade has one
   (https://interactivebrokers.github.io/tws-api/tick_types.html): times are stored as "received".
 - the unit of theta is not documented: Greeks are stored as unverified, see ``unit_check``.
+
+Which contracts are recorded: the next four standard monthly expiries, strikes on a fixed grid within a range
+around the price, and every contract that was recorded before and still trades. So the price of a position
+can be followed to its end, however far the market moves.
 """
 
 from __future__ import annotations
@@ -23,11 +27,12 @@ import math
 import os
 import re
 import tempfile
+import warnings
 from collections import Counter, deque
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -36,9 +41,11 @@ import pandas as pd
 
 from . import options, storage
 
-DAYS = (7, 14, 30, 45, 60, 90)
-STRIKES = (0.9, 1.1)
-MAX_CONTRACTS = 600
+MONTHS = 4  # standard monthly expiries recorded by default
+STRIKES = (0.85, 1.15)  # fractions of the price of the underlying
+STEPS = {"SPY": 5.0, "SPX": 50.0}  # distance between recorded strikes; others: every listed strike
+MAX_CONTRACTS = 600  # contracts of one underlying that were not recorded before
+MAX_TOTAL = 1500  # all contracts of one underlying
 LINES = 80
 RATE = 40
 
@@ -156,19 +163,44 @@ class Plan:
     details: object  # contract details of the underlying
     ticker: object  # its open price stream
     price: float
-    expiries: list[date]
+    expiries: dict[date, str]  # last trading day -> trading class
+    step: float | None
     requested: int = 0
     unlisted: int = 0  # planned, but Interactive Brokers says there is no such contract
-    contracts: list = field(default_factory=list)  # contract details of the listed options
-    distances: list[float] = field(default_factory=list)  # |strike / price - 1| of every contract to download
+    recorded: list = field(default_factory=list)  # contract details of options that were recorded before
+    new: list = field(default_factory=list)  # contract details of the others
+    distances: list[float] = field(default_factory=list)  # |strike / price - 1| of new ones, answered or not
+    delisted: int = 0  # recorded before, but there is no such contract any more
+    skipped: int = 0  # left out because of a limit
+    others: dict[date, set[str]] = field(default_factory=dict)  # expiries kept only for contracts recorded before
+
+    @property
+    def contracts(self) -> list:
+        """What will be downloaded. Contracts recorded before come first, in case the connection is lost."""
+        return self.recorded + self.new
 
     @property
     def to_download(self) -> int:
         """Contracts that exist, plus those for which no answer came."""
         return self.requested - self.unlisted
 
+    @property
+    def unanswered(self) -> int:
+        return self.to_download - len(self.contracts) - self.skipped
+
+    def keep_new(self, count: int) -> None:
+        """Leave out all but the ``count`` new contracts with strikes closest to the price."""
+
+        def distance(details) -> tuple:
+            c = details.contract
+            return abs(c.strike / self.price - 1), c.lastTradeDateOrContractMonth, c.strike, c.right
+
+        kept = sorted(self.new, key=distance)[:count]
+        self.skipped += len(self.new) - len(kept)
+        self.new = kept
+
     def strikes_that_fit(self, limit: int) -> float | None:
-        """The largest distance from the price that keeps the plan within ``limit`` contracts."""
+        """The largest distance from the price that keeps the new contracts within ``limit``."""
         first_out = sorted(self.distances)[limit]
         width = math.floor(first_out * 1000 - 1e-6) / 1000
         return width if width > 0 else None
@@ -222,11 +254,20 @@ class Desk:
                 return []
             raise
 
-    def plan(self, underlying: Underlying, days: Sequence[int] = DAYS, strikes: tuple[float, float] = STRIKES) -> Plan:
-        """Choose expiries and strikes and look up which contracts exist. Downloads no option price.
+    def plan(
+        self,
+        underlying: Underlying,
+        days: Sequence[int] | None = None,
+        strikes: tuple[float, float] = STRIKES,
+        step: float | None = None,
+        recorded: Iterable[storage.StoredContract] = (),
+    ) -> Plan:
+        """Choose contracts and look up which of them exist. Downloads no option price.
 
-        For each number of ``days`` the closest expiry is taken. The price of the underlying is needed
-        because ``strikes`` are fractions of it; its stream stays open for ``capture``.
+        Expiries: the next standard monthly ones, or the closest to each number of ``days``. Strikes: the
+        multiples of ``step`` (None: every listed strike) within ``strikes``, which are fractions of the
+        price of the underlying; the stream of that price stays open for ``capture``. Contracts in
+        ``recorded`` are added up to their last trading day, whatever the price.
         """
         from ib_async import Contract, RequestError
 
@@ -243,12 +284,14 @@ class Desk:
         exchange = "SMART" if any(c.exchange == "SMART" for c in chains) else u.exchange
         chains = [c for c in chains if c.exchange == exchange]
         # classes such as "2SPY" are options changed by a split or merger
-        own = [c for c in chains if c.tradingClass.startswith(u.symbol.replace(" ", "").replace(".", ""))]
-        chains = own or chains
+        name = u.symbol.replace(" ", "").replace(".", "")
+        chains = [c for c in chains if c.tradingClass.startswith(name)] or chains
         today = self.clock().astimezone(ZoneInfo(details.timeZoneId)).date()
-        expiries = nearest_expiries({_date(e) for c in chains for e in c.expirations}, today, days)
-        if not expiries:
-            raise ValueError(f"{u.symbol}: Interactive Brokers lists no options")
+        expiries = choose_expiries(chains, name, today, days)
+        recorded = [c for c in recorded if c.last_trade_date >= today]
+        if not expiries and not recorded:
+            what = "options" if days is not None else "standard monthly expiries; choose others with --days"
+            raise ValueError(f"{u.symbol}: Interactive Brokers lists no {what}")
 
         ticker = self._stream(details.contract)
         self.streams += 1
@@ -257,37 +300,56 @@ class Desk:
         if price is None:
             raise ValueError(f"{u.symbol}: no price arrived, so no strikes can be chosen")
 
-        plan = Plan(u, details, ticker, price, expiries)
+        plan = Plan(u, details, ticker, price, expiries, step)
         low, high = strikes[0] * price, strikes[1] * price
-        for expiry in expiries:
-            for chain in chains:
-                if expiry not in {_date(e) for e in chain.expirations}:
-                    continue
-                planned = {(float(k), right) for k in chain.strikes if low <= k <= high for right in "CP"}
-                listed = None
-                if self.connected:
-                    wanted = Contract(
-                        secType="OPT", symbol=u.symbol, lastTradeDateOrContractMonth=f"{expiry:%Y%m%d}",
-                        exchange=exchange, currency=u.currency, tradingClass=chain.tradingClass,
-                        multiplier=chain.multiplier,
-                    )  # fmt: skip
-                    try:
-                        listed = {
-                            (float(d.contract.strike), d.contract.right[:1]): d
-                            for d in self._contract_details(wanted)
-                            if low <= d.contract.strike <= high
-                        }
-                    except (RequestError, ConnectionError, TimeoutError, asyncio.TimeoutError):
-                        pass  # no answer: the contracts stay requested and will be missing
-                if listed is not None:
-                    planned |= set(listed)
-                    plan.unlisted += len(planned - set(listed))
-                    plan.contracts += [listed[key] for key in sorted(listed)]
-                plan.requested += len(planned)
-                there = planned if listed is None else listed
-                plan.distances += [abs(strike / price - 1) for strike, _ in there]
+
+        def fits(strike: float) -> bool:
+            if step is not None and abs(strike / step - round(strike / step)) > 1e-6:
+                return False
+            return low - 1e-6 <= strike <= high + 1e-6  # 1.15 * 100 is a little less than 115 for a computer
+
+        # both by last trading day, trading class and multiplier: one lookup for each
+        chosen: dict[tuple[date, str, int], set] = {}
+        before: dict[tuple[date, str, int], set] = {}
+        for chain in chains:
+            for expiry in {_date(e) for e in chain.expirations}:
+                if expiries.get(expiry) == chain.tradingClass:
+                    group = chosen.setdefault((expiry, chain.tradingClass, int(float(chain.multiplier))), set())
+                    group |= {(float(k), right) for k in chain.strikes if fits(k) for right in "CP"}
+        for c in recorded:
+            before.setdefault((c.last_trade_date, c.trading_class, c.multiplier), set()).add((c.strike, c.right))
+
+        for key in sorted({*chosen, *before}):
+            expiry, trading_class, multiplier = key
+            known = before.get(key, set())
+            planned = known | chosen.get(key, set())
+            if key not in chosen:
+                plan.others.setdefault(expiry, set()).add(trading_class)
+            listed = None
+            if self.connected:
+                wanted = Contract(
+                    secType="OPT", symbol=u.symbol, lastTradeDateOrContractMonth=f"{expiry:%Y%m%d}",
+                    exchange=exchange, currency=u.currency, tradingClass=trading_class, multiplier=str(multiplier),
+                )  # fmt: skip
+                try:
+                    found = self._contract_details(wanted)
+                    listed = {(float(d.contract.strike), d.contract.right[:1]): d for d in found}
+                except (RequestError, ConnectionError, TimeoutError, asyncio.TimeoutError):
+                    pass  # no answer: the contracts stay requested and will be missing
+            if listed is None:
+                there = planned
+            else:
+                there = {k for k in listed if k in known or (key in chosen and fits(k[0]))}
+                planned |= there
+                plan.unlisted += len(planned - there)
+                plan.delisted += len(known - there)
+                plan.recorded += [listed[k] for k in sorted(there & known)]
+                plan.new += [listed[k] for k in sorted(there - known)]
+            plan.requested += len(planned)
+            plan.distances += [abs(strike / price - 1) for strike, _ in there - known]
         if not plan.to_download:
-            raise ValueError(f"{u.symbol}: no strikes between {low:g} and {high:g}")
+            on_grid = "" if step is None else f" that are multiples of {step:g}"
+            raise ValueError(f"{u.symbol}: no strikes between {low:g} and {high:g}{on_grid}")
         return plan
 
     def capture(self, plan: Plan, root: str | Path | None = None) -> Result:
@@ -298,12 +360,12 @@ class Desk:
         and no ask" is an answer too. Nothing is stored if the type of the underlying's price is unknown.
         """
         started = self.clock()
-        problems: Counter[str] = Counter()
+        problems = Counter({"skipped because of a limit": plan.skipped})
         rows = []
         if self._wait(lambda: _quote_type(plan.ticker) is not None):
             rows = self._download(plan, problems)
         elif self.connected:
-            problems["quote type of the underlying unknown"] = plan.to_download
+            problems["quote type of the underlying unknown"] = plan.to_download - plan.skipped
         problems["connection lost or no answer"] = plan.to_download - len(rows) - sum(problems.values())
         path = quotes = None
         if rows:
@@ -443,6 +505,37 @@ def nearest_expiries(listed: set[date], today: date, days: Sequence[int]) -> lis
     return sorted({min(coming, key=lambda e: (abs((e - today).days - d), e)) for d in days}) if coming else []
 
 
+def monthly_expiries(listed: Iterable[date], today: date) -> list[date]:
+    """The standard monthly expiries from ``today`` on, as last trading days.
+
+    Standard options expire on the third Friday. The last trading day is the Thursday before if that Friday
+    is a holiday, and for options settled in the morning, such as those of the class SPX.
+    """
+    listed, found = set(listed), []
+    for first in {e.replace(day=1) for e in listed}:
+        friday = first + timedelta(days=(4 - first.weekday()) % 7 + 14)
+        found += [d for d in (friday, friday - timedelta(days=1)) if d in listed][:1]
+    return sorted(d for d in found if d >= today)
+
+
+def choose_expiries(chains: Iterable, name: str, today: date, days: Sequence[int] | None = None) -> dict[date, str]:
+    """Last trading days and the trading class recorded for each.
+
+    An expiry has one class only: the one called ``name`` if it has that expiry (SPX before SPXW). Without
+    ``days`` the next ``MONTHS`` standard monthly expiries of that class are taken.
+    """
+    chains = sorted(chains, key=lambda c: (c.tradingClass != name, c.tradingClass))
+    classes: dict[date, str] = {}
+    for chain in chains:
+        for expiry in chain.expirations:
+            classes.setdefault(_date(expiry), chain.tradingClass)
+    if days is not None:
+        chosen = nearest_expiries(set(classes), today, days)
+    else:
+        chosen = monthly_expiries([e for e, c in classes.items() if c == chains[0].tradingClass], today)[:MONTHS]
+    return {expiry: classes[expiry] for expiry in chosen}
+
+
 def _date(text: str) -> date:
     return datetime.strptime(text[:8], "%Y%m%d").date()
 
@@ -529,57 +622,114 @@ def unit_check(quotes: pd.DataFrame, session_date: date, rate: float = 0.0375) -
     return {name: sum(values) / 2 for name, values in ratios.items()}
 
 
+def _recorded_before(underlying: str, root: str | Path | None, now: datetime, say: Callable[[str], None]) -> list:
+    """Contracts recorded before that may still trade. A damaged file is named; the others still count."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        # a day of margin, because the date at the exchange is not known yet
+        found = storage.stored_contracts(underlying, "ibkr", now.date() - timedelta(days=1), root)
+    for warning in caught:
+        say(f"WARNING {underlying}: {warning.message}")
+    return found
+
+
 def run(
     desk: Desk,
     underlyings: Sequence[Underlying],
     *,
-    days: Sequence[int] = DAYS,
+    days: Sequence[int] | None = None,
     strikes: tuple[float, float] = STRIKES,
+    steps: Mapping[str, float] | None = None,
     max_contracts: int = MAX_CONTRACTS,
+    max_total: int = MAX_TOTAL,
     dry_run: bool = False,
     root: str | Path | None = None,
     say: Callable[[str], None] = print,
 ) -> int:
-    """Plan all underlyings, then download them. Returns 0 if everything is complete, 1 if anything is
-    missing, 2 if a plan is over ``max_contracts``, in which case nothing is downloaded."""
+    """Plan all underlyings, then download them.
+
+    ``steps`` replaces or extends ``STEPS``. If an underlying has more than ``max_contracts`` new contracts,
+    no new contract is downloaded at all, only those recorded before. If all its contracts are more than
+    ``max_total``, those recorded before are downloaded and the new ones closest to the price, as many as fit.
+
+    Returns 0 if everything is complete, 1 if anything is missing, 2 if ``max_contracts`` was exceeded.
+    """
     from ib_async import RequestError
 
     began = desk.clock()
+    steps = {**STEPS, **(steps or {})}
     plans, failed = [], False
     for u in underlyings:
         try:
-            plan = desk.plan(u, days, strikes)
+            recorded = _recorded_before(u.symbol, root, began, say)
+        except ValueError as exc:
+            if not dry_run:
+                raise
+            say(f"NOTE contracts recorded before are not counted: {exc}")
+            recorded = []
+        except OSError as exc:  # without them, contracts would silently drop out
+            say(f"ERROR {u.symbol}: not planned: {exc}")
+            failed = True
+            continue
+        step = steps.get(u.symbol)
+        try:
+            plan = desk.plan(u, days, strikes, step, recorded)
         except (ValueError, RequestError, ConnectionError, TimeoutError, asyncio.TimeoutError) as exc:
             say(f"ERROR {u.symbol}: not planned: {exc or 'no answer'}")
             failed = True
             continue
         plans.append(plan)
         today = desk.clock().astimezone(ZoneInfo(plan.details.timeZoneId)).date()
-        dates = ", ".join(f"{e} ({(e - today).days}d)" for e in plan.expiries)
-        say(f"{u.symbol}: price {plan.price:g}, expiries {dates}")
+        dates = ", ".join(f"{e} ({(e - today).days}d) {name}" for e, name in plan.expiries.items())
+        say(f"{u.symbol}: price {plan.price:g}, last trading days and classes: {dates or 'none'}")
+        if days is None and len(plan.expiries) < MONTHS:
+            say(f"  NOTE only {len(plan.expiries)} standard monthly expiries are listed")
+        if plan.others:
+            also = ", ".join(f"{e} {'/'.join(sorted(names))}" for e, names in sorted(plan.others.items()))
+            say(f"  and contracts recorded before with {also}")
+        grid = "every listed strike" if step is None else f"every strike that is a multiple of {step:g}"
+        say(f"  {grid} from {strikes[0] * plan.price:g} to {strikes[1] * plan.price:g}")
         say(f"  {plan.to_download} contracts to download, {plan.requested} planned, {plan.unlisted} not listed")
-        if (unanswered := plan.to_download - len(plan.contracts)) > 0:
-            say(f"  WARNING no answer about {unanswered} contracts; they will be missing")
+        say(f"  {len(plan.recorded)} of them recorded before, {len(plan.distances)} new")
+        if plan.delisted:
+            say(f"  WARNING {plan.delisted} contracts recorded before are no longer listed, perhaps after a split")
+        if plan.unanswered:
+            say(f"  WARNING no answer about {plan.unanswered} contracts; they will be missing")
             failed = True
         state = is_open(plan.details, desk.clock())
         if state is not True:
             what = "is closed" if state is False else "may be closed (trading hours unknown)"
             say(f"  WARNING the exchange {what}: prices can be old or missing")
 
-    total = sum(p.to_download for p in plans)
-    lines = max(1, desk.lines - desk.streams)
-    say(f"Total: {total} contracts, at most about {_minutes(total * WAIT / lines)} of downloading")
-    over = [p for p in plans if p.to_download > max_contracts]
+    over = [p for p in plans if len(p.distances) > max_contracts]
     for p in over:
-        say(f"ERROR {p.underlying.symbol}: {p.to_download} contracts are more than the limit of {max_contracts}")
+        say(f"ERROR {p.underlying.symbol}: {len(p.distances)} new contracts are more than the limit of {max_contracts}")
         if width := p.strikes_that_fit(max_contracts):
-            say(f"  --strikes {1 - width:.3f} {1 + width:.3f} would fit; or fewer --days or a higher --max-contracts")
+            say(f"  --strikes {1 - width:.3f} {1 + width:.3f} would fit; or a larger --step or --max-contracts")
     if over:
-        say("Nothing was downloaded.")
-        return 2
+        for p in plans:
+            p.keep_new(0)
+        plans = [p for p in plans if p.contracts]
+        if not plans:
+            say("Nothing was downloaded.")
+            return 2
+        say("No new contract is downloaded, only those recorded before.")
+    for p in plans:
+        if (count := len(p.contracts)) > max_total:
+            p.keep_new(max(0, max_total - len(p.recorded)))
+            say(f"WARNING {p.underlying.symbol}: {count} contracts are more than the total limit of {max_total}")
+            say(f"  {p.skipped} new ones are skipped, those farthest from the price; {len(p.contracts)} remain")
+            failed = True
+
+    lines = max(1, desk.lines - desk.streams)
+    total = sum(len(p.contracts) for p in plans)
+    say(f"Total: {total} contracts, at most about {_minutes(total * WAIT / lines)} of downloading")
     if dry_run:
+        if not desk.connected:
+            say("ERROR connection lost")
+            failed = True
         say("Dry run: no option price was requested and nothing was stored.")
-        return int(failed)
+        return 2 if over else int(failed)
 
     for plan in plans:
         name = plan.underlying.symbol
@@ -609,7 +759,7 @@ def run(
                 " (both should be near 1)"
             )
     say(f"Finished in {_minutes((desk.clock() - began).total_seconds())}")
-    return int(failed)
+    return 2 if over else int(failed)
 
 
 def _minutes(seconds: float) -> str:
@@ -620,3 +770,15 @@ def parse_strikes(low: float, high: float) -> tuple[float, float]:
     if not 0 < low < high < 10:
         raise ValueError(f"strikes are fractions of the price, low before high, such as 0.9 1.1; got {low:g} {high:g}")
     return low, high
+
+
+def parse_step(text: str) -> tuple[str, float]:
+    """``SPY=5``: record the strikes of SPY that are multiples of 5."""
+    symbol, _, number = text.rpartition("=")
+    try:
+        step = float(number)
+    except ValueError:
+        step = 0.0
+    if not symbol.strip() or not 0 < step < math.inf:
+        raise ValueError(f"expected SYMBOL=STEP, such as SPY=5, got {text!r}")
+    return symbol.strip().upper(), step

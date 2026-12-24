@@ -44,14 +44,23 @@ def _underlying(text: str) -> ibkr.Underlying:
         raise argparse.ArgumentTypeError(str(exc)) from None
 
 
+def _step(text: str) -> tuple[str, float]:
+    try:
+        return ibkr.parse_step(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
 def _capture(p: argparse.ArgumentParser, a: argparse.Namespace) -> int:
     try:
         strikes = ibkr.parse_strikes(*a.strikes)
-        root = None if a.dry_run else storage.data_dir(a.data)  # before connecting, so that nothing is lost
+        root = a.data if a.dry_run else storage.data_dir(a.data)  # before connecting, so that nothing is lost
     except ValueError as exc:
         p.error(str(exc))
     if len({u.symbol for u in a.underlyings}) < len(a.underlyings):
         p.error("an underlying is listed twice")
+    if unknown := {symbol for symbol, _ in a.step} - {u.symbol for u in a.underlyings}:
+        p.error(f"--step names underlyings that are not captured: {', '.join(sorted(unknown))}")
     if a.lines <= len(a.underlyings):
         p.error(f"--lines must be above the number of underlyings ({len(a.underlyings)}), which use one line each")
     try:
@@ -60,7 +69,8 @@ def _capture(p: argparse.ArgumentParser, a: argparse.Namespace) -> int:
             try:
                 return ibkr.run(
                     ibkr.Desk(ib, lines=a.lines), a.underlyings, days=a.days, strikes=strikes,
-                    max_contracts=a.max_contracts, dry_run=a.dry_run, root=root,
+                    steps=dict(a.step), max_contracts=a.max_contracts, max_total=a.max_total,
+                    dry_run=a.dry_run, root=root,
                 )  # fmt: skip
             finally:
                 ib.disconnect()
@@ -103,14 +113,25 @@ def main(argv: list[str] | None = None) -> int:
     cap = sub.add_parser("capture", help="record option chains from Interactive Brokers (read-only)")
     cap.add_argument("underlyings", nargs="+", type=_underlying, help="SPY, or an index such as SPX:IND:CBOE")
     cap.add_argument(
-        "--days", nargs="+", type=_number(int, 0), default=list(ibkr.DAYS), help="take the expiry closest to each"
-    )
+        "--days", nargs="+", type=_number(int, 0),
+        help=f"take the expiry closest to each number of days, not the next {ibkr.MONTHS} standard monthly ones",
+    )  # fmt: skip
     cap.add_argument(
         "--strikes", nargs=2, type=float, default=ibkr.STRIKES, metavar=("LOW", "HIGH"), help="fractions of the price"
     )
     cap.add_argument(
-        "--max-contracts", type=_number(int, 1), default=ibkr.MAX_CONTRACTS, help="stop if an underlying has more"
-    )
+        "--step", nargs="+", type=_step, default=[], metavar="SYMBOL=STEP",
+        help="record only strikes that are multiples of the step (default: "
+        + ", ".join(f"{symbol}={step:g}" for symbol, step in ibkr.STEPS.items()) + "; others every listed strike)",
+    )  # fmt: skip
+    cap.add_argument(
+        "--max-contracts", type=_number(int, 1), default=ibkr.MAX_CONTRACTS,
+        help="download no new contracts if an underlying has more new ones",
+    )  # fmt: skip
+    cap.add_argument(
+        "--max-total", type=_number(int, 1), default=ibkr.MAX_TOTAL,
+        help="all contracts of an underlying; above it the new ones farthest from the price are skipped",
+    )  # fmt: skip
     cap.add_argument("--dry-run", action="store_true", help="show expiries, contracts and time, but no option prices")
     cap.add_argument("--data", help=f"data folder outside any repository (default: {storage.ENV_VAR})")
     cap.add_argument("--lines", type=_number(int, 2), default=ibkr.LINES, help="market data lines used at a time")

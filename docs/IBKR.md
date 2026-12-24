@@ -43,16 +43,19 @@ Do this between 9:30 and 16:00 New York time. No option price is requested; the 
 the strike range depends on it.
 
 ```powershell
-quantdesk capture SPY --days 30 --strikes 0.98 1.02 --dry-run
+quantdesk capture SPY --strikes 0.98 1.02 --dry-run
 ```
 
 It shows the expiries, the number of contracts and the longest time the download can take. For a live account add
 `--port 7496`.
 
+Whatever you record is followed until it expires (see step 7). For experiments use a data folder of their own, such as
+`--data "C:\quant-test"`.
+
 ## 5. First small capture
 
 ```powershell
-quantdesk capture SPY --days 30 --strikes 0.98 1.02
+quantdesk capture SPY --strikes 0.98 1.02
 ```
 
 Compare a few contracts with the option chain in TWS:
@@ -83,14 +86,30 @@ three puts near the money with 14 days or more left.
 ## 7. The daily capture
 
 ```powershell
-quantdesk capture SPY QQQ SPX:IND:CBOE --strikes 0.97 1.03
+quantdesk capture SPY SPX:IND:CBOE
 ```
+
+What it records:
+
+- **Expiries:** the next four standard monthly ones (third Friday). They are the same tomorrow, until one expires and the
+  next one follows. The closest expiry to "30 days" would be another one every few days.
+- **Strikes:** multiples of a fixed step within 85% to 115% of the price. The step is absolute, so the same strikes
+  come back when the price moves.
+- **Everything recorded before:** a contract that was stored once is recorded in every later capture up to its last
+  trading day, also if its strike has left the range. A position can be priced on every day with a capture.
+- **One class per expiry:** SPX and SPXW can share a date but settle at different times (SPX in the morning, SPXW at the
+  close). SPX is taken where it has the expiry. The plan names the class, and every row has it in `trading_class`.
+
+SPX options stop trading on the Thursday before their expiry. The plan shows last trading days, the stored `expiry` is
+the Friday and `last_trade_date` the Thursday. Underlyings without third-Friday expiries, such as VIX, need `--days`.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--days` | 7 14 30 45 60 90 | the expiry closest to each number of days |
-| `--strikes` | 0.9 1.1 | lowest and highest strike as a fraction of the price |
-| `--max-contracts` | 600 | per underlying; above it nothing is downloaded and a fitting range is suggested |
+| `--strikes` | 0.85 1.15 | lowest and highest strike as a fraction of the price |
+| `--step` | SPY=5 SPX=50 | distance between strikes; every listed strike for other underlyings. `--step QQQ=10 SPY=2` |
+| `--days` | not used | take the expiry closest to each number of days instead of the monthly ones |
+| `--max-contracts` | 600 | new contracts per underlying. Above it no new contract is downloaded, only those recorded before; a fitting range is suggested; exit code 2 |
+| `--max-total` | 1500 | all contracts per underlying. Above it those recorded before are downloaded and the new ones closest to the price; the number skipped is shown; exit code 1 |
 | `--lines` | 80 | market data lines in use at a time; the default allowance of 100 is shared with your TWS screens |
 | `--rate` | 40 | requests per second; with 100 lines the allowance is 50 |
 
@@ -106,10 +125,12 @@ Limits: [market data lines](https://www.interactivebrokers.com/docs/market-data/
 | `quote type unknown` | nobody can say whether the price was live, so it was not stored |
 | `no quote arrived` | no answer for bid or ask within 10 seconds |
 | `the exchange is closed` | prices can be old or missing |
+| `skipped because of a limit` | contracts left out by `--max-contracts` or `--max-total` |
+| `recorded before are no longer listed` | the terms of an option can change after a split or merger; look the contract up in TWS |
 | `another capture is still running` | only one capture at a time |
 
 A lost connection ends the run; start it again and a new, complete chain is stored next to the incomplete one. The
-command ends with exit code 0 only if every chain is complete.
+command ends with exit code 0 only if every chain is complete. A dry run ends with 1 if the connection was lost.
 
 ## What it cannot do
 
