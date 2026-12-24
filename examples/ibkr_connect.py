@@ -11,7 +11,7 @@ from ib_async import IB, Stock
 port = int(sys.argv[1]) if len(sys.argv) > 1 else 7497
 ib = IB()
 ib.connect("127.0.0.1", port, clientId=1, readonly=True)
-print("Connected. Accounts:", ib.managedAccounts())
+print("Connected. Accounts:", ["***" + a[-2:] for a in ib.managedAccounts()])
 
 for p in ib.positions():
     print(f"{p.contract.localSymbol:<25} {p.position:>8} @ {p.avgCost:.2f}")

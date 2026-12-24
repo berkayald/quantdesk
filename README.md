@@ -26,6 +26,7 @@ forecasts. See the [roadmap](docs/ROADMAP.md).
 | `stats` | Ljung-Box, Lo-MacKinlay variance ratio, bootstrap event study | Is there any predictability, or is it a random walk? |
 | `montecarlo` | GBM, stationary block bootstrap, GARCH-t paths; touch probabilities | Risk and dispersion, not direction (paths are martingales by default) |
 | `options` | Black-Scholes prices and Greeks, implied volatility, strategies, hold-and-sell evaluation | Put-call parity, theta/vega trade-offs, spreads vs single calls |
+| `rotation` | Monthly theme rotation: momentum ranking, trend filter, costs, random-pick test | Does following the money beat simply holding the market? |
 | `report` / `cli` | Markdown report and command line | Reproducible research |
 
 ## Install
@@ -51,6 +52,9 @@ quantdesk report NASA --expiry 2027-03-19 --iv 0.51 --hold 8 --out reports/nasa.
 
 # work offline from your own CSV (columns: date, open, high, low, close, volume)
 quantdesk report MX --csv data/mx.csv
+
+# rank themes by momentum and backtest the rotation rule
+quantdesk rotation --csv themes.csv --benchmark SPY --top 2
 ```
 
 From Python:
@@ -62,9 +66,14 @@ df = data.load_prices("NASA")
 rep = report.build_report(df, "NASA")
 print(rep.to_markdown())
 
-spread = options.bull_call_spread(20, 24)
+spread = options.bull_call_spread(20, 25)
 print(spread.greeks(S=21.14, T=87 / 365, r=0.0375, sigma=0.51))
 ```
+
+## Skills
+
+[`skills/`](skills) holds instructions that let an AI assistant run these analyses the same way every
+time. The first one is [theme-rotation](skills/theme-rotation/SKILL.md).
 
 ## Method notes
 
@@ -77,7 +86,8 @@ print(spread.greeks(S=21.14, T=87 / 365, r=0.0375, sigma=0.51))
   is capped at 200% a year in simulation. Treat it as the stress case.
 - **Options.** Strategies are bought at model mid plus half the bid/ask spread per leg, marked to
   model after the holding period and sold at mid minus half the spread. A flat implied volatility is
-  assumed unless you change it; real quotes include skew.
+  assumed unless you change it; real quotes include skew. The default half spread is 5 cents, which is
+  far too low for thinly traded options: pass `--half-spread` from a real quote.
 
 ## Development
 

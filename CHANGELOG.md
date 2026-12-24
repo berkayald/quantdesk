@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0] - 2026-12-24
+
+### Added
+- `rotation`: monthly theme rotation with momentum ranking, trend filter, costs and a random-pick test.
+- `quantdesk rotation` command and `--half-spread` option for `quantdesk report`.
+- `skills/theme-rotation`: the workflow as an assistant skill.
+
 ## [0.1.0] - 2026-12-24
 
 ### Added

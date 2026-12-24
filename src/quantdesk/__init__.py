@@ -1,6 +1,6 @@
 """quantdesk: a personal quant research desk."""
 
-from . import data, indicators, montecarlo, options, report, stats, volatility
+from . import data, indicators, montecarlo, options, report, rotation, stats, volatility
 
-__version__ = "0.1.0"
-__all__ = ["data", "indicators", "montecarlo", "options", "report", "stats", "volatility"]
+__version__ = "0.2.0"
+__all__ = ["data", "indicators", "montecarlo", "options", "report", "rotation", "stats", "volatility"]

@@ -6,8 +6,11 @@ import argparse
 from datetime import date
 from pathlib import Path
 
+import pandas as pd
+
 from .data import load_prices
 from .report import OptionsConfig, build_report
+from .rotation import to_markdown as rotation_markdown
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -21,22 +24,35 @@ def main(argv: list[str] | None = None) -> None:
     rep.add_argument("--sims", type=int, default=20000, help="Monte Carlo paths per model")
     rep.add_argument("--expiry", help="option expiry YYYY-MM-DD (enables the option section)")
     rep.add_argument("--iv", type=float, help="at-the-money implied volatility, e.g. 0.51")
+    rep.add_argument("--half-spread", type=float, default=0.05, help="half the bid/ask spread per option, in dollars")
     rep.add_argument("--hold", type=int, default=8, help="holding period in trading days")
     rep.add_argument("--out", help="write the Markdown report to this file")
+
+    rot = sub.add_parser("rotation", help="rank themes by momentum and backtest the rule")
+    rot.add_argument("--csv", required=True, help="closing prices: a date column, then one column per theme")
+    rot.add_argument("--benchmark", default="SPY", help="column used as the benchmark, not as a theme")
+    rot.add_argument("--top", type=int, default=2, help="number of themes to hold")
+    rot.add_argument("--cost-bps", type=float, default=15.0, help="cost per unit traded, in basis points")
+    rot.add_argument("--out", help="write the Markdown report to this file")
 
     a = p.parse_args(argv)
     if a.cmd == "report":
         df = load_prices(a.ticker, a.csv, a.period)
         opt = None
         if a.expiry and a.iv:
-            opt = OptionsConfig(expiry=date.fromisoformat(a.expiry), iv=a.iv)
+            opt = OptionsConfig(expiry=date.fromisoformat(a.expiry), iv=a.iv, half_spread=a.half_spread)
         md = build_report(df, a.ticker.upper(), sims=a.sims, opt=opt, hold_trading_days=a.hold).to_markdown()
-        if a.out:
-            Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-            Path(a.out).write_text(md, encoding="utf-8")
-            print(f"Report written to {a.out}")
-        else:
-            print(md)
+    else:
+        prices = pd.read_csv(a.csv, index_col=0, parse_dates=True)
+        if a.benchmark not in prices:
+            p.error(f"benchmark column {a.benchmark!r} is not in {a.csv}")
+        md = rotation_markdown(prices.drop(columns=a.benchmark), prices[a.benchmark], a.top, a.cost_bps)
+    if a.out:
+        Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(a.out).write_text(md, encoding="utf-8")
+        print(f"Report written to {a.out}")
+    else:
+        print(md)
 
 
 if __name__ == "__main__":
