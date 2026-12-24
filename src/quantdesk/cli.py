@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from . import ibkr, storage
+from . import forecast_data, forecast_report, ibkr, storage
 from .data import load_prices
 from .report import OptionsConfig, build_report
 from .rotation import to_markdown as rotation_markdown
@@ -83,6 +83,19 @@ def _capture(p: argparse.ArgumentParser, a: argparse.Namespace) -> int:
     return 1
 
 
+def _forecast_test(p: argparse.ArgumentParser, a: argparse.Namespace) -> str | None:
+    try:
+        root = storage.data_dir(a.data)
+    except ValueError as exc:
+        p.error(str(exc))
+    try:
+        series, notes = forecast_data.load(root, refresh=a.refresh)
+    except ValueError as exc:
+        print(f"ERROR {exc}", file=sys.stderr)
+        return None
+    return forecast_report.run(series, notes)
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="quantdesk", description="Personal quant research desk")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -140,10 +153,19 @@ def main(argv: list[str] | None = None) -> int:
     cap.add_argument("--port", type=int, default=7497, help="7497 for a paper account in TWS, 7496 for a live one")
     cap.add_argument("--client-id", type=_number(int, 1), default=71, help="any number from 1, unique in TWS")
 
+    fore = sub.add_parser("forecast-test", help="is our 21-day volatility forecast better than the VIX?")
+    fore.add_argument("--data", help=f"data folder outside any repository (default: {storage.ENV_VAR})")
+    fore.add_argument("--refresh", action="store_true", help="download again instead of using the saved files")
+    fore.add_argument("--out", help="write the Markdown report to this file")
+
     a = p.parse_args(argv)
     if a.cmd == "capture":
         return _capture(p, a)
-    if a.cmd == "report":
+    if a.cmd == "forecast-test":
+        md = _forecast_test(p, a)
+        if md is None:
+            return 1
+    elif a.cmd == "report":
         if (a.expiry is None) != (a.iv is None):
             p.error("the option section needs both --expiry and --iv")
         df = load_prices(a.ticker, a.csv, a.period)
