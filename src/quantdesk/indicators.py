@@ -85,6 +85,9 @@ def vwap(df: pd.DataFrame, start=None) -> float:
 
 def volume_profile(df: pd.DataFrame, bin_width: float | None = None) -> pd.Series:
     """Share of traded volume per price bucket: a rough map of where holders' cost basis sits."""
+    missing = df[["high", "low", "close", "volume"]].isna().any(axis=1)
+    if missing.any():
+        raise ValueError(f"price or volume missing on {missing.sum()} days, first on {df.index[missing][0]}")
     tp = typical_price(df)
     if bin_width is None:
         bin_width = float(np.round((tp.max() - tp.min()) / 25, 2)) or 0.01

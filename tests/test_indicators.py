@@ -162,3 +162,11 @@ def test_unchanged_days_are_neither_buying_nor_selling():
     assert indicators.up_down_volume_ratio(df, 3).iloc[-1] == pytest.approx(200 / 400)
     assert indicators.mfi(df, 3).iloc[-1] == pytest.approx(100 * 2200 / (2200 + 4000))
     assert indicators.obv(df).to_list() == [0, 200, 200, -200]
+
+
+@pytest.mark.parametrize("name", ["high", "low", "close", "volume"])
+def test_volume_profile_names_the_day_with_a_missing_value(name):
+    gap = BARS.copy()
+    gap.iloc[[2, 3], gap.columns.get_loc(name)] = np.nan
+    with pytest.raises(ValueError, match="missing on 2 days, first on 2024-01-03"):
+        indicators.volume_profile(gap)
