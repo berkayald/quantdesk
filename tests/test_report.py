@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from quantdesk import montecarlo, options, stats, volatility
+from quantdesk import data, montecarlo, options, stats, volatility
 from quantdesk.cli import main
 from quantdesk.report import OptionsConfig, Report, build_report, strike_grid
 
@@ -179,6 +179,7 @@ def test_touch_levels_are_three_average_ranges_away(prices):
         (["--hold", "0"], "--hold"),
         (["--sims", "0"], "--sims"),
         (["--iv", "0", "--expiry", "2026-06-19"], "--iv"),
+        (["--iv", "51", "--expiry", "2026-06-19"], "0.51 means 51%"),
         (["--half-spread", "-1"], "--half-spread"),
         (["--commission", "-1"], "--commission"),
         (["--expiry", "19.06.2026"], "--expiry"),
@@ -218,5 +219,18 @@ def test_cli_defaults_equal_the_python_defaults(prices, tmp_path, capsys):
     prices.rename_axis("date").to_csv(csv)
     expiry = (prices.index[-1] + timedelta(days=90)).date()
     main(["report", "test", "--csv", str(csv), "--sims", "300", "--expiry", expiry.isoformat(), "--iv", "0.5"])
-    same = build_report(prices, "TEST", sims=300, opt=OptionsConfig(expiry, 0.5)).to_markdown()
+    # read the same file: some pandas versions round the last digit, which moves the GARCH fit
+    same = build_report(data.load_csv(csv), "TEST", sims=300, opt=OptionsConfig(expiry, 0.5)).to_markdown()
     assert capsys.readouterr().out.strip() == same.strip()
+
+
+def test_hold_reaches_the_evaluation(prices, monkeypatch):
+    """Paths rise by one dollar a day from 20, so a 1-dollar call held to expiry is worth 19 plus the hold."""
+    ramp = np.tile(20.0 + np.arange(1, 64), (10, 1))
+    monkeypatch.setattr(montecarlo, "block_bootstrap", lambda *a, **k: ramp)
+    monkeypatch.setattr(montecarlo, "garch_t", lambda *a, **k: ramp)
+    for hold, days in ((3, 4), (10, 14)):
+        expiry = prices.index[-1].date() + timedelta(days=days)
+        opt = OptionsConfig(expiry, 0.5, half_spread=0, commission=0, strikes=[1.0])
+        row = build_report(prices, "TEST", sims=10, opt=opt, hold_trading_days=hold).options.iloc[0]
+        assert row["expected_pnl"] + row["entry_cost"] == pytest.approx((19 + hold) * 100)

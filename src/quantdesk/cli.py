@@ -13,13 +13,21 @@ from .report import OptionsConfig, build_report
 from .rotation import to_markdown as rotation_markdown
 
 
-def _number(kind, low, strict=False):
-    """An argparse type: a number of ``kind`` that is at least ``low`` (or above it if ``strict``)."""
+def _volatility(text: str) -> float:
+    """An argparse type: volatility as a fraction; values above 5 are most likely meant as percent."""
+    value = float(text)
+    if not 0 < value <= 5:
+        raise argparse.ArgumentTypeError(f"must be above 0 and at most 5, where 0.51 means 51%; got {text}")
+    return value
+
+
+def _number(kind, low):
+    """An argparse type: a number of ``kind`` that is at least ``low``."""
 
     def parse(text: str):
         value = kind(text)
-        if not (value > low if strict else value >= low):
-            raise argparse.ArgumentTypeError(f"must be {'above' if strict else 'at least'} {low}, got {text}")
+        if not value >= low:
+            raise argparse.ArgumentTypeError(f"must be at least {low}, got {text}")
         return value
 
     parse.__name__ = kind.__name__  # used by argparse in "invalid int value"
@@ -36,7 +44,7 @@ def main(argv: list[str] | None = None) -> None:
     rep.add_argument("--period", default="2y", help="history to download, e.g. 1y, 2y, 5y")
     rep.add_argument("--sims", type=_number(int, 1), default=20000, help="Monte Carlo paths per model")
     rep.add_argument("--expiry", type=date.fromisoformat, help="option expiry YYYY-MM-DD (option section, needs --iv)")
-    rep.add_argument("--iv", type=_number(float, 0, strict=True), help="at-the-money implied volatility, e.g. 0.51")
+    rep.add_argument("--iv", type=_volatility, help="at-the-money implied volatility, e.g. 0.51")
     rep.add_argument(
         "--half-spread", type=_number(float, 0), default=0.05, help="half the bid/ask spread per option, in dollars"
     )

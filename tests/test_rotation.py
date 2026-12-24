@@ -254,3 +254,36 @@ def test_current_trend_flag_is_the_latest_one(themes):
     changed.iloc[-1] *= [0.1, 1.0, 10.0]  # the winner crashes and the loser jumps on the last day
     flags = rotation.backtest(changed).current()["above_trend"]
     assert not flags["A"] and flags["C"]
+
+
+def test_report_uses_the_given_cost(themes):
+    """The rotation row must equal a backtest at the same cost, and a high cost must lower it."""
+
+    def shown(cost):
+        md = rotation.to_markdown(themes, themes["B"].rename("SPY"), cost_bps=cost, n=2)
+        line = next(x for x in md.splitlines() if x.startswith("| Rotation"))
+        return float(line.split("|")[2])
+
+    for cost in (0, 300):
+        assert shown(cost) == pytest.approx(rotation.backtest(themes, cost_bps=cost).metrics["cagr"], abs=0.0051)
+    assert shown(300) < shown(0) - 0.02
+
+
+def test_report_shows_the_latest_weights(themes):
+    """A and C swap their returns half way, so the first and the last holding differ."""
+    r = themes.pct_change().fillna(0.0)
+    r.iloc[350:] = r.iloc[350:][["C", "B", "A"]].to_numpy()
+    swapped = 100 * (1 + r).cumprod()
+    targets = rotation.backtest(swapped, top_n=1).targets
+    assert targets.iloc[0]["A"] == 1 and targets.iloc[-1]["C"] == 1
+    assert ": C 100%; cash 0%." in rotation.to_markdown(swapped, themes["B"].rename("SPY"), top_n=1, n=2)
+
+
+def test_cli_does_not_trade_the_benchmark(themes, tmp_path, capsys):
+    """The benchmark is the strongest column by far, but it must not appear in the ranking."""
+    csv = tmp_path / "t.csv"
+    themes.iloc[:360].assign(SPY=100 * 1.01 ** np.arange(360)).rename_axis("date").to_csv(csv)
+    main(["rotation", "--csv", str(csv), "--top", "1"])
+    out = capsys.readouterr().out
+    ranking = out.split("## Ranking today")[1].split("Weights set on")[0]
+    assert "| A " in ranking and "SPY" not in ranking

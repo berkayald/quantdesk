@@ -143,3 +143,12 @@ def test_default_volume_profile_has_about_25_buckets(prices):
     profile = indicators.volume_profile(prices)
     assert 25 <= len(profile) <= 27
     assert (np.diff(profile.index) > 0).all() and profile.sum() == pytest.approx(1)
+
+
+def test_unchanged_days_are_neither_buying_nor_selling():
+    """Changes up, flat, down with volumes 200, 300, 400: the flat day must not count on either side."""
+    df = pd.DataFrame({"close": [10.0, 11.0, 11.0, 10.0], "volume": [100.0, 200.0, 300.0, 400.0]})
+    df = df.assign(open=df["close"], high=df["close"], low=df["close"])
+    assert indicators.up_down_volume_ratio(df, 3).iloc[-1] == pytest.approx(200 / 400)
+    assert indicators.mfi(df, 3).iloc[-1] == pytest.approx(100 * 2200 / (2200 + 4000))
+    assert indicators.obv(df).to_list() == [0, 200, 200, -200]

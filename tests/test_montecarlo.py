@@ -1,6 +1,7 @@
 import numpy as np
 import pandas as pd
 import pytest
+from scipy.stats import t as student_t
 
 from quantdesk import montecarlo, volatility
 
@@ -131,3 +132,32 @@ def test_bootstrap_blocks_run_forward_in_time():
     first, second = (np.unique(day.round(8), return_inverse=True)[1] for day in lr.T)
     follows = ((second - first) % 3 == 1).mean()
     assert follows == pytest.approx(0.9 + 0.1 / 3, abs=0.006)  # a new block lands there one time in three
+
+
+@pytest.mark.parametrize("model", ["gbm", "garch"])
+def test_every_day_is_a_fair_game(model):
+    """The average price equals the start on each single day, also while the volatility still changes."""
+    fit = volatility.GarchFit(omega=0.1, alpha=0.05, beta=0.75, nu=8, last_variance=60.0, last_return=0.0)
+    if model == "garch":
+        paths = montecarlo.garch_t(fit, 100.0, 15, n=100000)
+    else:
+        paths = montecarlo.gbm(100.0, 0.9, 15, n=100000)
+    error = paths.std(axis=0) / 100000**0.5
+    assert (np.abs(paths.mean(axis=0) - 100) < 4 * error).all()
+
+
+@pytest.mark.parametrize("nu", [10, 100])
+def test_garch_shocks_have_student_t_tails(nu):
+    """Beyond four standard deviations, against the exact Student-t probability."""
+    fit = volatility.GarchFit(omega=0.1, alpha=0.1, beta=0.8, nu=nu, last_variance=1.0, last_return=0.0)
+    shocks = np.log(montecarlo.garch_t(fit, 1.0, 1, n=2_000_000, seed=12)[:, 0]) * 100
+    expected = 2 * student_t.sf(4 * (nu / (nu - 2)) ** 0.5, nu)
+    count = (np.abs(shocks) > 4).sum()
+    assert count == pytest.approx(expected * 2_000_000, abs=5 * (expected * 2_000_000) ** 0.5)
+
+
+def test_bootstrap_wraps_from_the_last_day_to_the_first():
+    """One endless block over a 7-day history must visit every day again after 7 steps."""
+    history = pd.Series(np.arange(7) * 0.01)
+    lr = np.diff(np.log(montecarlo.block_bootstrap(history, 1.0, 15, n=5000, mean_block=1e12)), axis=1)
+    assert lr[:, 7:] == pytest.approx(lr[:, :7], abs=2e-3)  # only the martingale correction differs

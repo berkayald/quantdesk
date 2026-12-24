@@ -41,11 +41,12 @@ def test_yahoo_download_with_a_fake_client(monkeypatch):
     calls = []
 
     def download(ticker, **kwargs):
-        calls.append((ticker, kwargs["period"], kwargs["interval"]))
+        calls.append((ticker, kwargs["period"], kwargs["interval"], kwargs["auto_adjust"]))
         return raw if ticker == "XYZ" else raw.iloc[:0]
 
     monkeypatch.setitem(sys.modules, "yfinance", SimpleNamespace(download=download))
-    assert data.load_prices("XYZ", period="1y").iloc[0].to_list() == [11, 12, 8, 10, 100]
-    assert calls == [("XYZ", "1y", "1d")]
+    for period in ("1y", "5y"):
+        assert data.load_prices("XYZ", period=period).iloc[0].to_list() == [11, 12, 8, 10, 100]
+    assert calls == [("XYZ", "1y", "1d", False), ("XYZ", "5y", "1d", False)]
     with pytest.raises(ValueError, match="no data"):
         data.load_yahoo("NONE")

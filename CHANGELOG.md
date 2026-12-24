@@ -9,7 +9,8 @@
 - `report`: default strikes were rounded to whole dollars, so a 3 dollar stock got only two strikes and a 0.40 dollar
   stock crashed the program. The step is now at most 5% of the price.
 - `quantdesk report`: `--hold 0` used the last simulated day, and `--expiry` without `--iv` silently left out the
-  option section. Both are errors now, as are negative costs and a volatility of zero.
+  option section. Both are errors now, as are negative costs and a volatility of zero
+  or above 5 (`--iv 51` instead of `0.51`).
 - `report`: the Monte Carlo section now says that `touch` counts daily closes only.
 - README and roadmap: CI does not run on every push, and releases are not tagged.
 

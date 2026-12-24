@@ -273,3 +273,20 @@ def test_shortest_calendar_span_of_a_hold(trading, calendar):
     options.evaluate(options.long_call(21), S, paths, **kwargs, hold_calendar_days=calendar)
     with pytest.raises(ValueError, match="do not fit"):
         options.evaluate(options.long_call(21), S, paths, **kwargs, hold_calendar_days=calendar - 1)
+
+
+@pytest.mark.parametrize("strike", [16, 21, 28])
+def test_implied_vol_is_the_same_for_call_and_put(strike):
+    """Put-call parity fixes the put price, so both options must give back one volatility."""
+    call = call_by_hand(S, strike, T, R, SIG)
+    put = call - S + strike * math.exp(-R * T)
+    assert options.implied_vol(call, S, strike, T, R, "call") == pytest.approx(SIG, rel=1e-6)
+    assert options.implied_vol(put, S, strike, T, R, "put") == pytest.approx(SIG, rel=1e-6)
+
+
+def test_return_of_a_credit_spread_is_measured_on_the_risk():
+    """The most a 20/24 bear call can earn is the credit, on a risk of 4 minus the credit."""
+    bear = options.Strategy("Bear call", [options.Leg(20, "call", -1), options.Leg(24)])
+    res = options.evaluate(bear, S, at(10), **AT_EXPIRY, **FREE)
+    credit = call_by_hand(S, 20, 14 / 365, R, SIG) - call_by_hand(S, 24, 14 / 365, R, SIG)
+    assert res["expected_return"] == pytest.approx(credit / (4 - credit))
