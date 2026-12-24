@@ -2,5 +2,5 @@
 
 from . import data, indicators, montecarlo, options, report, rotation, stats, volatility
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 __all__ = ["data", "indicators", "montecarlo", "options", "report", "rotation", "stats", "volatility"]

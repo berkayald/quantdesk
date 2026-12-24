@@ -103,3 +103,21 @@ def test_event_study_finds_a_real_effect():
     events.iloc[days] = True
     res = stats.event_study(pd.Series(np.exp(np.cumsum(r))), events, 1)
     assert res["n"] == 20 and res["p_higher"] < 0.01 and res["p_lower"] > 0.99
+
+
+def test_rsi_by_hand():
+    """n = 2, changes +2, -1, +3: average gain 2, 1, 2 and loss 0, 0.5, 0.25, so RS = 8."""
+    assert indicators.rsi(pd.Series([10.0, 12.0, 11.0, 14.0]), n=2).iloc[-1] == pytest.approx(100 - 100 / 9)
+
+
+def test_cmf_by_hand():
+    """Close at the high (+1) on 100 shares, then a quarter up the range (-0.5) on 300 shares."""
+    df = pd.DataFrame({"high": [12.0, 12.0], "low": [10.0, 8.0], "close": [12.0, 9.0], "volume": [100.0, 300.0]})
+    assert indicators.cmf(df, n=2).iloc[-1] == pytest.approx((100 - 150) / 400)
+
+
+def test_event_study_mean_by_hand():
+    """Event on day 1, horizon 2: the return runs from day 1 to day 3."""
+    close = pd.Series([100.0, 110.0, 90.0, 121.0, 80.0])
+    res = stats.event_study(close, pd.Series([False, True, False, False, False]), 2)
+    assert res["n"] == 1 and res["mean"] == pytest.approx(np.log(1.1))

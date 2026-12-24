@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "quantdesk"
-version = "0.2.0"
+version = "0.2.1"
 description = "A personal quant research desk: indicators, volatility models, Monte Carlo and option strategy analysis from the command line."
 readme = "README.md"
 requires-python = ">=3.10"

@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.2.1] - unreleased
+## [0.2.1] - 2026-12-24
 
 Corrections after an independent audit of v0.2.0. Results from v0.2.0 that use the parts below are wrong
 and should be run again.
@@ -29,6 +29,10 @@ and should be run again.
 ### Added
 - `--commission` for `quantdesk report`, 0.65 dollars per contract and side by default.
 - Size and power tests for the variance ratio and a false-alarm test for the event study.
+- Tests with expected values from closed forms, hand calculations, textbook examples or numerical integration. The
+  v0.2.0 tests were too weak: of 38 formulas broken on purpose they noticed 4. All 38 are noticed now.
+- The look-ahead test for `rotation` changed all themes by the same factor and so could not see a leak in the
+  ranking. It now changes each theme separately around every month end, and a new test checks the trading day.
 
 ## [0.2.0] - 2026-12-24
 

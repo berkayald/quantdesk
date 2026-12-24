@@ -28,13 +28,60 @@ def test_falling_market_goes_to_cash(themes):
 
 
 def test_no_lookahead(themes):
-    """Changing prices after a date must not change anything decided or earned up to that date."""
-    cut = themes.index[500]
-    changed = themes.copy()
-    changed.loc[changed.index > cut] *= np.linspace(1, 5, (changed.index > cut).sum())[:, None]
-    a, b = rotation.backtest(themes), rotation.backtest(changed)
-    pd.testing.assert_series_equal(a.returns.loc[:cut], b.returns.loc[:cut])
-    pd.testing.assert_frame_equal(a.targets.loc[:cut], b.targets.loc[:cut])
+    """Changing prices after a date must not change anything decided or earned up to that date.
+
+    Every theme gets its own random future, so the ranking changes too, and the dates include the
+    days around each rebalance, where a leak of a single day matters.
+    """
+    base = rotation.backtest(themes)
+    rng = np.random.default_rng(0)
+    month_ends = [themes.index.get_loc(d) for d in base.targets.index[1:-1]]
+    for cut in sorted({m + k for m in month_ends for k in (-1, 0, 1)}):
+        changed = themes.copy()
+        changed.iloc[cut + 1 :] *= np.exp(rng.normal(0, 0.3, (len(themes) - cut - 1, themes.shape[1])))
+        res, day = rotation.backtest(changed), themes.index[cut]
+        pd.testing.assert_series_equal(base.returns.loc[:day], res.returns.loc[:day])
+        pd.testing.assert_frame_equal(base.targets.loc[:day], res.targets.loc[:day])
+
+
+def test_signal_trades_at_the_next_close():
+    """Signal at the close of day 1, trade at the close of day 2, first return on day 3.
+
+    The look-ahead test cannot see a trade at the signal's own close, so the day is checked here.
+    """
+    idx = pd.bdate_range("2024-01-01", periods=5)
+    prices = pd.DataFrame({"A": 100 * np.cumprod([1, 1.10, 1.20, 1.30, 1.40])}, idx)
+    targets = pd.DataFrame({"A": [1.0]}, idx[[1]])
+    net, turnover = rotation.strategy_returns(prices, targets, cost_bps=20)
+    assert net.to_numpy() == pytest.approx([0, 0, 0, 0.30 - 0.0020, 0.40])
+    assert turnover.to_numpy() == pytest.approx([0, 0, 0, 1, 0])
+
+
+def test_switching_themes_pays_both_sides():
+    idx = pd.bdate_range("2024-01-01", periods=6)
+    prices = pd.DataFrame(100.0, idx, ["A", "B"])
+    targets = pd.DataFrame({"A": [1.0, 0.0], "B": [0.0, 1.0]}, idx[[0, 2]])
+    net, _ = rotation.strategy_returns(prices, targets, cost_bps=15)
+    assert net.to_numpy() == pytest.approx([0, 0, -0.0015, 0, -0.0030, 0])
+
+
+def test_rebalance_dates_skip_the_unfinished_month():
+    dates = rotation.rebalance_dates(pd.bdate_range("2024-01-02", "2024-03-14"))
+    assert list(dates) == [pd.Timestamp("2024-01-31"), pd.Timestamp("2024-02-29")]
+
+
+def test_momentum_score_by_hand():
+    """Day 4 against days 3 and 2: (120/100 - 1 + 120/80 - 1) / 2 = 0.35."""
+    prices = pd.DataFrame({"A": [90.0, 80.0, 100.0, 120.0, 500.0]})
+    assert rotation.momentum_scores(prices, (1, 2))["A"].iloc[3] == pytest.approx(0.35)
+
+
+def test_random_picks_of_all_themes_equal_the_strategy(themes):
+    """When every theme is held there is nothing to pick, so all random Sharpe ratios are the same."""
+    res = rotation.backtest(themes, top_n=3)
+    sharpes = rotation.random_pick_sharpes(themes, res, top_n=3, n=3)
+    assert res.targets.to_numpy().sum() > 0
+    assert sharpes == pytest.approx(np.full(3, res.metrics["sharpe"]))
 
 
 def test_costs_reduce_returns(themes):
@@ -69,10 +116,15 @@ def test_unsorted_or_duplicate_dates_rejected(themes):
 
 
 def test_cli_rotation_accepts_newest_first(themes, tmp_path, capsys):
-    data = themes.assign(SPY=themes.mean(axis=1)).rename_axis("date")
+    data = themes.iloc[:360].assign(SPY=themes.mean(axis=1)).rename_axis("date")  # short, so it runs fast
     outputs = []
     for name, frame in (("old_first", data), ("new_first", data.iloc[::-1])):
         frame.to_csv(tmp_path / f"{name}.csv")
         main(["rotation", "--csv", str(tmp_path / f"{name}.csv"), "--top", "1"])
         outputs.append(capsys.readouterr().out)
     assert outputs[0] == outputs[1]
+
+
+def test_sharpe_by_hand():
+    """Returns of 1% and 3%: mean 0.02, sample deviation 0.01 * sqrt(2), so sqrt(2) * sqrt(252)."""
+    assert rotation.metrics(pd.Series([0.01, 0.03]))["sharpe"] == pytest.approx(np.sqrt(2 * 252))

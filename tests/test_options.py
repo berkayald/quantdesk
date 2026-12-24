@@ -2,6 +2,7 @@ import math
 
 import numpy as np
 import pytest
+from scipy.integrate import quad
 
 from quantdesk import options
 
@@ -112,3 +113,67 @@ def test_hold_past_expiry_is_rejected():
         options.evaluate(options.long_call(21), 21.0, ramp, 3, SIG, hold_calendar_days=11)
     with pytest.raises(ValueError, match="do not fit"):
         options.evaluate(options.long_call(21), 21.0, ramp, 3, SIG, hold_calendar_days=3)
+
+
+def price_by_integration(s, k, t, r, sigma, kind):
+    """Discounted expected payoff under the lognormal density, without the Black-Scholes formula."""
+    sd = sigma * math.sqrt(t)
+    strike_z = (math.log(k / s) - (r - sigma**2 / 2) * t) / sd  # the kink of the payoff
+
+    def integrand(z):
+        stock = s * math.exp((r - sigma**2 / 2) * t + sd * z)
+        payoff = stock - k if kind == "call" else k - stock
+        return payoff * math.exp(-(z**2) / 2) / math.sqrt(2 * math.pi)
+
+    lo, hi = (strike_z, 12.0) if kind == "call" else (-12.0, strike_z)
+    return math.exp(-r * t) * quad(integrand, lo, hi, epsabs=1e-12, epsrel=1e-12)[0]
+
+
+CASES = [(42, 40, 0.5, 0.10, 0.20), (21.14, 24, 0.24, 0.0375, 0.51), (100, 80, 1.5, 0.02, 0.35)]
+
+
+def test_textbook_prices():
+    # Hull, Options, Futures and Other Derivatives, Black-Scholes-Merton chapter: 4.76 and 0.81
+    assert options.bs_price(42, 40, 0.5, 0.10, 0.20, "call") == pytest.approx(4.76, abs=0.005)
+    assert options.bs_price(42, 40, 0.5, 0.10, 0.20, "put") == pytest.approx(0.81, abs=0.005)
+
+
+def test_textbook_greeks():
+    # Hull, Greek letters chapter: S=49, K=50, r=5%, sigma=20%, 20 weeks
+    g = options.greeks(49, 50, 0.3846, 0.05, 0.20)
+    assert g["delta"] == pytest.approx(0.522, abs=0.0005)
+    assert g["gamma"] == pytest.approx(0.066, abs=0.0005)
+    assert g["theta"] * 365 == pytest.approx(-4.31, abs=0.005)
+    assert g["vega"] * 100 == pytest.approx(12.1, abs=0.05)
+
+
+@pytest.mark.parametrize("kind", ["call", "put"])
+@pytest.mark.parametrize("case", CASES)
+def test_price_matches_integration(case, kind):
+    assert options.bs_price(*case, kind) == pytest.approx(price_by_integration(*case, kind), abs=1e-8)
+
+
+@pytest.mark.parametrize("kind", ["call", "put"])
+@pytest.mark.parametrize("case", CASES)
+def test_greeks_match_differences_of_integrated_price(case, kind):
+    s, k, t, r, sigma = case
+
+    def p(ds=0.0, dt=0.0, dv=0.0):
+        return price_by_integration(s + ds, k, t + dt, r, sigma + dv, kind)
+
+    h = s * 1e-3
+    g = options.greeks(*case, kind)
+    assert g["delta"] == pytest.approx((p(ds=h) - p(ds=-h)) / (2 * h), rel=1e-4)
+    assert g["gamma"] == pytest.approx((p(ds=h) - 2 * p() + p(ds=-h)) / h**2, rel=1e-3)
+    assert g["theta"] == pytest.approx(-(p(dt=1e-4) - p(dt=-1e-4)) / 2e-4 / 365, rel=1e-4)
+    assert g["vega"] == pytest.approx((p(dv=1e-4) - p(dv=-1e-4)) / 2e-4 / 100, rel=1e-4)
+
+
+def test_evaluate_uses_the_exit_day_and_remaining_time():
+    """Flat stock at 21 on day 8 only: entry with 87 days left, exit with 87 - 14 = 73."""
+    paths = np.full((10, 20), 60.0)
+    paths[:, 7] = 21.0
+    res = options.evaluate(options.long_call(21), S, paths, 87, SIG, r=R, **FREE)
+    entry, exit_ = call_by_hand(S, 21, 87 / 365, R, SIG), call_by_hand(21, 21, 73 / 365, R, SIG)
+    assert res["entry_cost"] == pytest.approx(entry * 100)
+    assert res["expected_pnl"] == pytest.approx((exit_ - entry) * 100)
