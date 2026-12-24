@@ -29,6 +29,7 @@ forecasts. See the [roadmap](docs/ROADMAP.md).
 | `rotation` | Monthly theme rotation: momentum ranking, trend filter, costs, random-pick test | Does following the money beat simply holding the market? |
 | `storage` | Option chains with bid, ask, implied volatility and Greeks in Parquet files, read with DuckDB | Point-in-time data: what was known when, and how good the quote was |
 | `ibkr` | Records option chains from Interactive Brokers, read-only | Bid, ask and delay of real quotes |
+| `forecast` / `evaluation` | Walk-forward forecasts of the 21-day variance (VIX, HAR, GARCH), QLIKE, Diebold-Mariano, CNDR | Do we forecast better than the market? [Rules fixed in advance](docs/FORECAST_TEST.md) |
 | `report` / `cli` | Markdown report and command line | Reproducible research |
 
 ## Install
@@ -57,6 +58,9 @@ quantdesk report MX --csv data/mx.csv
 
 # rank themes by momentum and backtest the rotation rule
 quantdesk rotation --csv themes.csv --benchmark SPY --top 2
+
+# is our volatility forecast better than the VIX? (downloads daily data into the folder)
+quantdesk forecast-test --data ~/quant-data
 ```
 
 From Python:

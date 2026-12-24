@@ -13,6 +13,9 @@ Dates are a plan, not a promise. Each release is small and tested.
 | v0.6 | Mar-Apr 2027 | Thesis study on LSEG Workspace data: do news features improve the volatility forecast? |
 | v1.0 | May-Jun 2027 | Thesis/paper draft, documented results, polished package |
 
+The forecast test of v0.4 was moved ahead of the rest of v0.3 (surface, exchange calendar, positions) in December 2026,
+because it is the first of the three gates below. Its rules are in [FORECAST_TEST.md](FORECAST_TEST.md).
+
 Option chains come first because old bid/ask quotes and implied volatilities are hard to get later:
 every day not saved is lost. News archives can be downloaded afterwards.
 
@@ -35,8 +38,8 @@ Three gates before any real money, in this order:
 
 | Block | Done | Planned |
 |---|---|---|
-| 1 Data | Daily prices (Yahoo, CSV); option chains from IBKR | GDELT, Finnhub, FRED v0.5; LSEG v0.6 |
+| 1 Data | Daily prices (Yahoo, CSV); option chains from IBKR; VIX and CNDR history from Cboe | GDELT, Finnhub, FRED v0.5; LSEG v0.6 |
 | 2 Storage | Option chains in Parquet, read with DuckDB; recording with `quantdesk capture`, each contract until it expires | |
-| 3 Models | GARCH, Monte Carlo, option scanner on model prices, theme rotation | IV surface and real prices v0.3; HAR v0.4; news sentiment v0.5 |
-| 4 Validation | Theme backtest with costs and a random-pick test; size and power tests for the variance ratio and event study | Walk-forward, Diebold-Mariano and option backtest v0.4; news vs GARCH v0.6 |
-| 5 Outputs | Report, rotation and capture commands, first skill | Positions and Greeks v0.3; journal and `option-check` v0.4; daily brief and stop alerts v0.5 |
+| 3 Models | GARCH, HAR with and without the VIX, Monte Carlo, option scanner on model prices, theme rotation | IV surface and real prices v0.3; news sentiment v0.5 |
+| 4 Validation | Theme backtest with costs and a random-pick test; size and power tests for the variance ratio and event study; walk-forward forecast test with Diebold-Mariano (`quantdesk forecast-test`) | First result on real data and option backtest v0.4; news vs GARCH v0.6 |
+| 5 Outputs | Report, rotation, capture and forecast-test commands, first skill | Positions and Greeks v0.3; journal and `option-check` v0.4; daily brief and stop alerts v0.5 |

@@ -21,9 +21,15 @@
 - Independent expected values or general rules (sign, scale, parity, known limits) for the formulas that had no real
   test: indicators, volatility windows, Ljung-Box, simulation summaries, report rows, rotation comparison, data
   loading.
+- `quantdesk forecast-test`: is our forecast of the 21-day volatility of the S&P 500 better than the VIX? Five fixed
+  models (raw VIX, adjusted VIX, HAR, GARCH, HAR+VIX) in a walk-forward test with an embargo of 21 days, QLIKE,
+  Diebold-Mariano for overlapping forecasts, and a second question on the Cboe iron condor index CNDR. The rule for the
+  answer, the data rules and the false alarms and power of the test are in `docs/FORECAST_TEST.md`, written before the
+  first run on real data. No result yet.
 
 ### Changed
 - Roadmap: a sharper central question, capped-loss strategies for v0.4 and three gates before real money.
+- Roadmap: the forecast test of v0.4 comes before the volatility surface and the exchange calendar of v0.3.
 
 ### Fixed
 - `indicators.volume_profile`: a day without a price or volume gave an unreadable error or an empty profile. The
