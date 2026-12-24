@@ -1,13 +1,16 @@
-"""Command line: ``quantdesk report NASA`` or ``quantdesk report NASA --csv prices.csv``."""
+"""Command line: ``quantdesk report NASA``, ``quantdesk rotation --csv prices.csv``, ``quantdesk capture SPY``."""
 
 from __future__ import annotations
 
 import argparse
+import asyncio
+import sys
 from datetime import date
 from pathlib import Path
 
 import pandas as pd
 
+from . import ibkr, storage
 from .data import load_prices
 from .report import OptionsConfig, build_report
 from .rotation import to_markdown as rotation_markdown
@@ -34,7 +37,43 @@ def _number(kind, low):
     return parse
 
 
-def main(argv: list[str] | None = None) -> None:
+def _underlying(text: str) -> ibkr.Underlying:
+    try:
+        return ibkr.Underlying.parse(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def _capture(p: argparse.ArgumentParser, a: argparse.Namespace) -> int:
+    try:
+        strikes = ibkr.parse_strikes(*a.strikes)
+        root = None if a.dry_run else storage.data_dir(a.data)  # before connecting, so that nothing is lost
+    except ValueError as exc:
+        p.error(str(exc))
+    if len({u.symbol for u in a.underlyings}) < len(a.underlyings):
+        p.error("an underlying is listed twice")
+    if a.lines <= len(a.underlyings):
+        p.error(f"--lines must be above the number of underlyings ({len(a.underlyings)}), which use one line each")
+    try:
+        with ibkr.single_capture():
+            ib = ibkr.connect(a.host, a.port, a.client_id, a.rate)
+            try:
+                return ibkr.run(
+                    ibkr.Desk(ib, lines=a.lines), a.underlyings, days=a.days, strikes=strikes,
+                    max_contracts=a.max_contracts, dry_run=a.dry_run, root=root,
+                )  # fmt: skip
+            finally:
+                ib.disconnect()
+    except ImportError:
+        print('ERROR ib_async is missing: pip install -e ".[ibkr]"', file=sys.stderr)
+    except (RuntimeError, OSError, asyncio.TimeoutError) as exc:
+        print(f"ERROR {exc or 'no answer from TWS'}", file=sys.stderr)
+        if isinstance(exc, (ConnectionError, TimeoutError, asyncio.TimeoutError)):
+            print(f"Is TWS running, with its API switched on at port {a.port}? See docs/IBKR.md.", file=sys.stderr)
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="quantdesk", description="Personal quant research desk")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -61,7 +100,28 @@ def main(argv: list[str] | None = None) -> None:
     rot.add_argument("--cost-bps", type=_number(float, 0), default=15.0, help="cost per unit traded, in basis points")
     rot.add_argument("--out", help="write the Markdown report to this file")
 
+    cap = sub.add_parser("capture", help="record option chains from Interactive Brokers (read-only)")
+    cap.add_argument("underlyings", nargs="+", type=_underlying, help="SPY, or an index such as SPX:IND:CBOE")
+    cap.add_argument(
+        "--days", nargs="+", type=_number(int, 0), default=list(ibkr.DAYS), help="take the expiry closest to each"
+    )
+    cap.add_argument(
+        "--strikes", nargs=2, type=float, default=ibkr.STRIKES, metavar=("LOW", "HIGH"), help="fractions of the price"
+    )
+    cap.add_argument(
+        "--max-contracts", type=_number(int, 1), default=ibkr.MAX_CONTRACTS, help="stop if an underlying has more"
+    )
+    cap.add_argument("--dry-run", action="store_true", help="show expiries, contracts and time, but no option prices")
+    cap.add_argument("--data", help=f"data folder outside any repository (default: {storage.ENV_VAR})")
+    cap.add_argument("--lines", type=_number(int, 2), default=ibkr.LINES, help="market data lines used at a time")
+    cap.add_argument("--rate", type=_number(int, 1), default=ibkr.RATE, help="requests per second")
+    cap.add_argument("--host", default="127.0.0.1")
+    cap.add_argument("--port", type=int, default=7497, help="7497 for a paper account in TWS, 7496 for a live one")
+    cap.add_argument("--client-id", type=int, default=71)
+
     a = p.parse_args(argv)
+    if a.cmd == "capture":
+        return _capture(p, a)
     if a.cmd == "report":
         if (a.expiry is None) != (a.iv is None):
             p.error("the option section needs both --expiry and --iv")
@@ -83,7 +143,8 @@ def main(argv: list[str] | None = None) -> None:
         print(f"Report written to {a.out}")
     else:
         print(md)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

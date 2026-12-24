@@ -8,6 +8,9 @@
 - `storage`: a price without its time is marked in `quote_issues`; `quote_delay` shows how old a delayed price is and
   `quote_time_basis` what its time means; readers can keep to chosen quote types and skip damaged files; theta and vega
   are stored in one fixed unit.
+- `quantdesk capture`: records option chains from Interactive Brokers, read-only, with a plan (`--dry-run`), a limit on
+  the number of contracts, the price of the underlying for every row and a count of missing contracts. Setup and first
+  run: `docs/IBKR.md`. Needs `ib_async` 2.1 or newer (`pip install -e ".[ibkr]"`).
 - CI run on Windows.
 - CI run on Python 3.10 with the oldest allowed version of every dependency.
 - README notes on known limits of the bootstrap, the volatility cap and the rotation backtest.

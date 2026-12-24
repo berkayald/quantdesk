@@ -23,8 +23,8 @@ dependencies = [
 
 [project.optional-dependencies]
 data = ["yfinance>=0.2.40"]
-ibkr = ["ib_async>=1.0"]
-dev = ["pytest>=8", "ruff>=0.5"]
+ibkr = ["ib_async>=2.1"]
+dev = ["pytest>=8", "ruff>=0.5", "ib_async>=2.1"]
 
 [project.scripts]
 quantdesk = "quantdesk.cli:main"

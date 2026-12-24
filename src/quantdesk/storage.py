@@ -85,6 +85,7 @@ SCHEMA = pa.schema(
         ("quote_delay", _TEXT),
         ("underlying_quote_delay", _TEXT),
         ("greek_units", _TEXT),  # "unverified" as long as nobody has checked the units the source uses
+        ("contracts_unlisted", _INT),  # requested, but the source says there is no such contract
     ]
 )
 
@@ -93,7 +94,7 @@ KEY = ["source", "captured_at", "underlying", "expiry", "strike", "right", "trad
 # set by write_chain, not by the caller's table
 _CHAIN_FIELDS = {
     "captured_at", "session_date", "exchange_tz", "source", "contracts_requested", "contracts_received",
-    "underlying", "quote_issues", "quote_delay", "underlying_quote_delay", "greek_units",
+    "contracts_unlisted", "underlying", "quote_issues", "quote_delay", "underlying_quote_delay", "greek_units",
 }  # fmt: skip
 _OPTIONAL = {"volume", "contract_id", "exercise_style", "settlement", "last_trade_date"}
 _NEVER_MISSING = ["expiry", "strike", "right", "multiplier", "trading_class", "currency", "quote_type"]
@@ -224,6 +225,7 @@ def _chain_table(
     source: str,
     exchange_tz: str,
     requested: int,
+    unlisted: int,
     theta_unit: str,
     vega_unit: str,
     units_verified: bool,
@@ -242,8 +244,9 @@ def _chain_table(
         raise ValueError(f"underlying must be a symbol without blanks around it, got {underlying!r}")
     if not isinstance(source, str) or not re.fullmatch("[a-z0-9_]+", source):
         raise ValueError(f"source must consist of a-z, 0-9 and _, got {source!r}")
-    if not isinstance(requested, (int, np.integer)) or isinstance(requested, bool):
-        raise ValueError(f"contracts_requested must be a whole number, got {requested!r}")
+    for name, count in (("contracts_requested", requested), ("contracts_unlisted", unlisted)):
+        if not isinstance(count, (int, np.integer)) or isinstance(count, bool) or count < 0:
+            raise ValueError(f"{name} must be a whole number, got {count!r}")
     for name, unit, units in (("theta_unit", theta_unit, THETA_UNITS), ("vega_unit", vega_unit, VEGA_UNITS)):
         if unit not in units:
             raise ValueError(f"{name} must be one of {tuple(units)}, got {unit!r}")
@@ -290,6 +293,7 @@ def _chain_table(
         "quote_issues": pa.array(_quote_issues(q), _TEXT),
         "contracts_requested": pa.array([requested] * n, _INT),
         "contracts_received": pa.array([n] * n, _INT),
+        "contracts_unlisted": pa.array([unlisted] * n, _INT),
     }
     # identical rows are stored once
     distinct = pa.table([columns[name] for name in SCHEMA.names], schema=SCHEMA)
@@ -301,8 +305,9 @@ def _chain_table(
         first = contract[contract.duplicated()].iloc[0].to_dict()
         raise ValueError(f"the chain has the same contract twice with different values: {first}")
     received = len(frame)
-    if not received <= requested:
-        raise ValueError(f"{received} contracts received, but only {requested} requested")
+    if not received + unlisted <= requested:
+        without = f" and {unlisted} not listed" if unlisted else ""
+        raise ValueError(f"{received} contracts received{without}, but only {requested} requested")
     table = distinct.take(pa.array(frame.index.to_numpy()))
     where = SCHEMA.get_field_index("contracts_received")
     return table.set_column(where, SCHEMA.field(where), pa.array([received] * received, _INT))
@@ -316,6 +321,7 @@ def write_chain(
     source: str,
     exchange_tz: str,
     contracts_requested: int,
+    contracts_unlisted: int = 0,
     theta_unit: str,
     vega_unit: str,
     units_verified: bool,
@@ -324,8 +330,9 @@ def write_chain(
     """Store one chain and return its file.
 
     ``quotes`` has one row per contract with the fields of ``SCHEMA``, except those given here or
-    computed. Compare ``contracts_received`` with ``contracts_requested`` to see whether a chain is
-    complete. Storing the same chain again changes nothing; storing other values under the same
+    computed. ``contracts_unlisted`` of the ``contracts_requested`` do not exist according to the source.
+    A chain is complete if ``contracts_received`` and ``contracts_unlisted`` add up to
+    ``contracts_requested``. Storing the same chain again changes nothing; storing other values under the same
     source, time and underlying is an error, and the first version stays.
 
     ``theta_unit`` (calendar_day, trading_day or year) and ``vega_unit`` (point or unit, where a unit is
@@ -335,7 +342,16 @@ def write_chain(
     """
     captured_at = _utc(captured_at, "captured_at")
     table = _chain_table(
-        quotes, underlying, captured_at, source, exchange_tz, contracts_requested, theta_unit, vega_unit, units_verified
+        quotes,
+        underlying,
+        captured_at,
+        source,
+        exchange_tz,
+        contracts_requested,
+        contracts_unlisted,
+        theta_unit,
+        vega_unit,
+        units_verified,
     )
     target = _chain_path(data_dir(root), underlying, captured_at, source)
     if target.exists():

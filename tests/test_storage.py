@@ -85,7 +85,8 @@ def test_round_trip_keeps_values_types_and_time_zone(tmp_path):
                 assert a == b, name
     fixed = {"underlying": "SPX", "source": "ibkr", "exchange_tz": "America/New_York", "contracts_requested": 4,
              "contracts_received": 4, "quote_issues": "", "session_date": pd.Timestamp("2026-12-24"),
-             "captured_at": pd.Timestamp("2026-12-24 20:45", tz="UTC"), "underlying_quote_delay": "none"}  # fmt: skip
+             "captured_at": pd.Timestamp("2026-12-24 20:45", tz="UTC"), "underlying_quote_delay": "none",
+             "contracts_unlisted": 0}  # fmt: skip
     for name, value in fixed.items():
         assert (got[name] == value).all(), name
     assert got["quote_delay"].to_list() == ["none", "since the close", "15-20 min", "since the close"]
@@ -122,7 +123,7 @@ def test_stored_schema_is_fixed():
         "quote_issues": text, "iv": number, "delta": number, "gamma": number, "theta": number, "vega": number,
         "iv_basis": text, "open_interest": whole, "volume": whole, "contract_id": whole, "exercise_style": text,
         "settlement": text, "last_trade_date": day, "quote_time_basis": text, "underlying_quote_time_basis": text,
-        "quote_delay": text, "underlying_quote_delay": text, "greek_units": text,
+        "quote_delay": text, "underlying_quote_delay": text, "greek_units": text, "contracts_unlisted": whole,
     }  # fmt: skip
 
 
@@ -472,6 +473,12 @@ def test_incomplete_chain_is_visible(tmp_path):
     write(tmp_path, contracts_requested=500)
     got = storage.read_chains("SPX", root=tmp_path)
     assert (got["contracts_requested"] == 500).all() and (got["contracts_received"] == 4).all()
+    write(tmp_path, underlying="C", contracts_requested=500, contracts_unlisted=496)
+    assert (storage.read_chains("C", root=tmp_path)["contracts_unlisted"] == 496).all()
+    with pytest.raises(ValueError, match="4 contracts received and 497 not listed, but only 500 requested"):
+        write(tmp_path, underlying="B", contracts_requested=500, contracts_unlisted=497)
+    with pytest.raises(ValueError, match="contracts_unlisted must be"):
+        write(tmp_path, underlying="B", contracts_unlisted=-1)
     with pytest.raises(ValueError, match="4 contracts received, but only 3 requested"):
         write(tmp_path, underlying="B", contracts_requested=3)
     for wrong in (4.5, 4.0, None, True, "4"):
