@@ -37,3 +37,29 @@ def test_expiry_before_the_end_of_the_hold_is_rejected(prices, days):
     opt = OptionsConfig(expiry=prices.index[-1].date() + timedelta(days=days), iv=0.5)
     with pytest.raises(ValueError, match="after the last price"):
         build_report(prices, "TEST", sims=500, opt=opt)
+
+
+def test_option_costs_reach_the_report(prices):
+    """A spread has two contracts: 2 * (0.10 * 100 + 0.65) dollars on top of the model price."""
+
+    def entry_cost(half_spread, commission):
+        expiry = prices.index[-1].date() + timedelta(days=90)
+        opt = OptionsConfig(expiry, 0.5, half_spread=half_spread, commission=commission, strikes=[20.0, 24.0])
+        return build_report(prices, "TEST", sims=500, opt=opt).options.loc["Bull call 20/24", "entry_cost"]
+
+    assert entry_cost(0.10, 0.65) - entry_cost(0.0, 0.0) == pytest.approx(21.30)
+
+
+def test_cli_passes_option_costs_on(prices, tmp_path, capsys):
+    csv = tmp_path / "p.csv"
+    prices.rename_axis("date").to_csv(csv)
+    expiry = (prices.index[-1] + timedelta(days=90)).date().isoformat()
+
+    def entry_cost(*costs):
+        main(["report", "T", "--csv", str(csv), "--sims", "200", "--expiry", expiry, "--iv", "0.5", *costs])
+        rows = [line for line in capsys.readouterr().out.splitlines() if line.startswith("| Long call")]
+        return {row.split("|")[1]: float(row.split("|")[2]) for row in rows}
+
+    free = entry_cost("--half-spread", "0", "--commission", "0")
+    paid = entry_cost("--half-spread", "0.2", "--commission", "3")
+    assert free and all(paid[k] - free[k] == pytest.approx(23, abs=0.011) for k in free)
