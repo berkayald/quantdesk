@@ -547,6 +547,36 @@ def test_a_holiday_on_the_third_friday_costs_no_month():
     assert code == 0 and "month in between" in said  # never silently
 
 
+@pytest.mark.parametrize("start", range(1, 13))
+def test_a_missing_month_is_named_in_every_season(start):
+    """Four months in a row have no gap, also across the new year; one missing month inside is always named."""
+    fake = flat()
+    fake.now = fake.start = datetime(2027, start, 1, 17, 0, tzinfo=timezone.utc)
+    months = [(2027 + m // 12, m % 12 + 1) for m in range(start - 1, start + 4)]
+    fridays = [f"{third_friday(*m):%Y%m%d}" for m in months]
+    for missing in (None, 1, 2, 3):
+        listed = [f for i, f in enumerate(fridays) if i != missing]
+        fake.chains = [fake.chain("SPY", listed)]
+        said = run(fake, days=None, dry_run=True)[1]
+        assert all(f"{f[:4]}-{f[4:6]}-{f[6:]}" in said for f in listed[:4])
+        assert ("month in between" in said) == (missing is not None)
+        # chosen by days, far apart is what was asked for
+        assert "month in between" not in run(fake, days=(1, 130), dry_run=True)[1]
+
+
+def test_a_month_is_over_after_its_last_trading_day():
+    """Whatever else is listed around the third Friday, no month is counted twice or searched again."""
+    listed = [date(2027, 1, 4) + timedelta(days=i) for i in range(90)]
+    january, february = date(2027, 1, 15), date(2027, 2, 19)
+    for day in listed[:46]:
+        first = ibkr.monthly_expiries(listed, day)[0]
+        assert first == (january if day <= january else february)
+        without = [d for d in listed if d not in (january, february)]
+        last = january - timedelta(days=1)
+        first = ibkr.monthly_expiries(without, day)[0]
+        assert first == (last if day <= last else february - timedelta(days=1))
+
+
 def test_the_grid_does_not_move_with_the_price():
     """Two prices a few dollars apart have the same strikes wherever their ranges overlap."""
     def strikes(price, step):
