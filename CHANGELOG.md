@@ -2,7 +2,22 @@
 
 ## [Unreleased]
 
+### Added
+- `storage`: option chains in Parquet files, read with DuckDB. `write_chain`, `read_chains` and `read_daily` (one
+  chain per day, the closest to a given time). New dependencies: `duckdb` and `pyarrow`.
+- CI run on Windows.
+- CI run on Python 3.10 with the oldest allowed version of every dependency.
+- README notes on known limits of the bootstrap, the volatility cap and the rotation backtest.
+- Independent expected values or general rules (sign, scale, parity, known limits) for the formulas that had no real
+  test: indicators, volatility windows, Ljung-Box, simulation summaries, report rows, rotation comparison, data
+  loading.
+
+### Changed
+- Roadmap: a sharper central question, capped-loss strategies for v0.4 and three gates before real money.
+
 ### Fixed
+- `indicators.volume_profile`: a day without a price or volume gave an unreadable error or an empty profile. The
+  error now names the day.
 - `options.evaluate`: the default hold was 8 trading days but 14 calendar days, which charged three days of time
   decay too many: a fairly priced call lost 4.34 dollars on average instead of 0.46. Calendar days now follow from
   the trading days (8 become 11), as `report` already did.
@@ -14,13 +29,6 @@
 - `indicators.volume_profile`: a highest price exactly on a bucket edge was counted in the bucket below.
 - `report`: the Monte Carlo section now says that `touch` counts daily closes only.
 - README and roadmap: CI does not run on every push, and releases are not tagged.
-
-### Added
-- CI run on Python 3.10 with the oldest allowed version of every dependency.
-- README notes on known limits of the bootstrap, the volatility cap and the rotation backtest.
-- Independent expected values or general rules (sign, scale, parity, known limits) for the formulas that had no real
-  test: indicators, volatility windows, Ljung-Box, simulation summaries, report rows, rotation comparison, data
-  loading.
 
 ## [0.2.1] - 2026-12-24
 

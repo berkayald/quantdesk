@@ -27,6 +27,7 @@ forecasts. See the [roadmap](docs/ROADMAP.md).
 | `montecarlo` | GBM, stationary block bootstrap, GARCH-t paths; touch probabilities | Risk and dispersion, not direction (paths are martingales by default) |
 | `options` | Black-Scholes prices and Greeks, implied volatility, strategies, hold-and-sell evaluation | Put-call parity, theta/vega trade-offs, spreads vs single calls |
 | `rotation` | Monthly theme rotation: momentum ranking, trend filter, costs, random-pick test | Does following the money beat simply holding the market? |
+| `storage` | Option chains with bid, ask, implied volatility and Greeks in Parquet files, read with DuckDB | Point-in-time data: what was known when, and how good the quote was |
 | `report` / `cli` | Markdown report and command line | Reproducible research |
 
 ## Install
@@ -70,6 +71,21 @@ spread = options.bull_call_spread(20, 25)
 print(spread.greeks(S=21.14, T=87 / 365, r=0.0375, sigma=0.51))
 ```
 
+Option chains are stored outside the repository, in a folder you choose:
+
+```python
+from datetime import datetime, time, timezone
+from quantdesk import storage
+
+# or set QUANTDESK_DATA_DIR once and leave out root; a folder inside a git repository is refused
+storage.write_chain(quotes, underlying="SPX", captured_at=datetime.now(timezone.utc), source="ibkr",
+                    exchange_tz="America/New_York", contracts_requested=500, root="D:/market-data")
+storage.read_daily("SPX", at=time(15, 45), root="D:/market-data")  # the chain closest to 15:45 New York time
+```
+
+`quotes` is a DataFrame with one row per contract; `storage.SCHEMA` lists the fields. Downloading chains is not part
+of the package yet.
+
 ## Skills
 
 [`skills/`](skills) holds instructions that let an AI assistant run these analyses the same way every
@@ -102,6 +118,12 @@ time. The first one is [theme-rotation](skills/theme-rotation/SKILL.md).
 - **Event study.** Neighbouring days share most of their forward return, so ten events in a row are not ten
   independent observations. The p-value compares the events with the same pattern moved to every other date.
 
+- **Stored chains.** Every chain is one file that never changes. Each quote says whether it was live, frozen, delayed
+  or delayed and frozen, and which option price its implied volatility comes from. Missing values stay missing. Bad
+  quotes (bid above ask, a negative price, a zero ask) are kept and named in `quote_issues`, so filter on it.
+  `session_date` is the date at the exchange when the chain was captured; a frozen quote can be older, which only
+  `quote_time` shows. Compare `quote_time` with `underlying_quote_time` before using an implied volatility.
+
 ## Development
 
 ```bash
@@ -110,8 +132,9 @@ pytest -q
 ```
 
 Continuous integration runs both on every pull request and on every push to `main`. A second job runs the tests on
-Python 3.10 with the oldest allowed version of every dependency. Contributions follow one issue, one branch, one pull
-request; see [docs/LEARNING.md](docs/LEARNING.md) for the issues planned for the next releases.
+Python 3.10 with the oldest allowed version of every dependency, a third one on Windows. Contributions follow one
+issue, one branch, one pull request; see [docs/LEARNING.md](docs/LEARNING.md) for the issues planned for the next
+releases.
 
 ## License
 
