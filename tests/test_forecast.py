@@ -193,9 +193,11 @@ def test_walk_forward_days_and_models(data, forecasts):
     assert 0.5 < ratio.median() < 1  # the VIX was made 30% too high
 
 
-def test_which_inputs_each_model_uses(data, forecasts):
+def test_which_inputs_each_model_uses(data):
     """The first 21 forecasts of the three regressions, computed again with statsmodels."""
-    rows = fc.build_panel(*data).rows
+    prices, vix = data
+    panel = fc.build_panel(prices, vix.drop(prices.index[100:200]))  # HAR could use these days, the others not
+    rows, (forecasts, _) = panel.rows, fc.walk_forward(panel, first="2018-12-03", garch=False)
     start = rows.index.get_loc(forecasts.index[0])
     train = rows.iloc[: start - 20].dropna()  # the same days for all three
     inputs = {"adjusted VIX": ["vix2"], "HAR": ["day", "week", "month"], "HAR+VIX": ["day", "week", "month", "vix2"]}
@@ -219,6 +221,19 @@ def test_garch_updates_daily_and_refits_every_21_days(data, forecasts):
         for _ in range(20):
             path.append(fit.omega + persistence * path[-1])
         assert forecasts["GARCH"].iloc[21 + k] == pytest.approx(np.mean(path) * 252 / 1e4, rel=1e-6)
+
+
+def test_garch_is_fitted_to_the_whole_past():
+    returns = np.log(market(1300)[0]["close"]).diff()
+    fit = fit_garch(returns.iloc[1:1291])
+    got = fc.garch_forecasts(returns, 1290)[0]
+    assert got[1290] == pytest.approx(fit.forecast_variance(21).mean() * 252 / 1e4)
+
+
+def test_vix_days_outside_the_price_history_are_not_missing_prices():
+    prices, vix = market(60)
+    issues = fc.build_panel(prices.iloc[10:50], vix).issues
+    assert issues["S&P 500 close missing on a day with a VIX"] == []
 
 
 def test_a_day_without_vix_is_left_out_for_every_model(data):
@@ -270,6 +285,17 @@ def test_without_noise_the_vix_is_the_expected_variance(days):
     high = rows["vix2"] > rows["vix2"].median()
     assert ratio[high].mean() == pytest.approx(1, abs=0.03)
     assert ratio[~high].mean() == pytest.approx(1, abs=0.03)
+
+
+def test_invented_ranges_measure_the_variance(days):
+    """The Parkinson variance is, on average, the variance of the returns; a little less in five-minute steps."""
+    rows = pd.concat([sim.world(np.random.default_rng(k), days, 9000, phi=0.6) for k in range(6)]).dropna()
+    assert 0.85 < rows["day"].mean() / rows["target"].mean() < 1
+
+
+def test_unrelated_signal_rarely_predicts_cndr():
+    runs = np.array([sim.cndr_run(k, 0.97, n=1500) for k in range(60)])
+    assert runs[:, 0].mean() < 0.2 and (runs[:, 1] <= runs[:, 0]).all()
 
 
 def test_noise_in_the_vix_makes_past_prices_useful(monkeypatch, days):

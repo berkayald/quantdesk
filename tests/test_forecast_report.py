@@ -1,4 +1,6 @@
-from datetime import date
+import sys
+from datetime import date, datetime, timezone
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -30,6 +32,9 @@ def test_parse_rules():
     assert fd.parse(text, ("close",), today=date(2020, 1, 6)).index[-1] == pd.Timestamp("2020-01-03")
     with pytest.raises(ValueError, match="two different values for 2020-01-02"):
         fd.parse(text + "2020-01-02,9\n", ("close",))
+    assert np.isnan(fd.parse(text + "2020-01-07,.\n", ("close",))["close"].iloc[-1])  # a dot for a missing value
+    with pytest.raises(ValueError, match="no rows"):
+        fd.parse(text, ("close",), today=date(2020, 1, 2))
     with pytest.raises(ValueError, match="no column high"):
         fd.parse(text, ("high", "close"))
     with pytest.raises(ValueError, match="no rows"):
@@ -74,6 +79,50 @@ def test_load_downloads_once(tmp_path):
     pd.testing.assert_frame_equal(first["vix"], second["vix"])
     fd.load(tmp_path, refresh=True, download=download)
     assert len(asked) == 10
+
+
+def test_an_unfinished_day_never_enters_the_file(tmp_path):
+    """Download at 10:00 in New York, read again days later: the half-finished day must not come back."""
+    texts = fake_files(100)  # the last day is Friday, 2017-05-19
+    morning = datetime(2017, 5, 19, 14, 0, tzinfo=timezone.utc)
+    first, notes = fd.load(tmp_path, download=lambda s: texts[s], now=morning)
+    later, again = fd.load(tmp_path, download=None, now=datetime(2017, 6, 1, tzinfo=timezone.utc))
+    assert notes == again
+    for name in fd.SOURCES:
+        assert first[name].index[-1] == pd.Timestamp("2017-05-18")
+        pd.testing.assert_frame_equal(first[name], later[name])
+    june = datetime(2017, 6, 1, tzinfo=timezone.utc)
+    full, _ = fd.load(tmp_path, refresh=True, download=lambda s: texts[s], now=june)
+    assert full["vix"].index[-1] == pd.Timestamp("2017-05-19")
+
+
+def test_today_is_the_day_in_new_york(tmp_path):
+    texts = fake_files(100)
+    night = datetime(2017, 5, 19, 3, 0, tzinfo=timezone.utc)  # still the 18th in New York, noon in Tokyo
+    series, _ = fd.load(tmp_path, download=lambda s: texts[s], now=night)
+    assert series["sp500"].index[-1] == pd.Timestamp("2017-05-17")
+
+
+def test_yahoo_download(monkeypatch):
+    asked = {}
+
+    def download(ticker, **options):
+        asked.update(options, ticker=ticker)
+        columns = pd.MultiIndex.from_product([["Close", "High", "Low"], [ticker]])
+        return pd.DataFrame([[2.0, 3.0, 1.0]], index=pd.DatetimeIndex(["2020-01-02"]), columns=columns)
+
+    monkeypatch.setitem(sys.modules, "yfinance", SimpleNamespace(download=download))
+    got = fd.parse(fd._download("yahoo:^GSPC"), ("high", "low", "close"))
+    assert got.iloc[0].tolist() == [3.0, 1.0, 2.0]
+    assert asked["ticker"] == "^GSPC" and asked["auto_adjust"] is False and asked["start"] == "1990-01-01"
+
+
+@pytest.mark.parametrize("name", ["sp500", "cndr", "tbill"])
+def test_a_needed_series_that_is_missing_is_an_error(tmp_path, name):
+    texts = fake_files(100)
+    del texts[fd.SOURCES[name][1]]
+    with pytest.raises(ValueError, match=fd.SOURCES[name][0]):
+        fd.load(tmp_path, download=lambda s: texts[s])
 
 
 def test_second_source_is_optional_the_others_are_not(tmp_path):
@@ -149,15 +198,21 @@ def test_side_results():
     f["GARCH"] *= 5
     side = fr.side_comparisons(f)
     assert set(side) == {"HAR", "GARCH"} and side["HAR"][0].gain > 0 > side["GARCH"][0].gain
-    assert all(corrected >= c.p for c, corrected in side.values())
+    noisy = fake_forecasts()
+    noisy["HAR"] = 0.04 * np.exp(np.random.default_rng(2).normal(0, 0.05, len(noisy)))
+    noisy["GARCH"] = 0.04 * np.exp(np.random.default_rng(3).normal(0, 0.04, len(noisy)))
+    side = fr.side_comparisons(noisy)
+    small, large = sorted((c.p, corrected) for c, corrected in side.values())
+    assert small[1] == pytest.approx(min(1, 2 * small[0])) and large[1] == pytest.approx(max(small[1], large[0]))
     assert fr.separate_series(f) == (21, 21)
     assert fr.separate_series(f.rename(columns={"adjusted VIX": "HAR+VIX", "HAR+VIX": "adjusted VIX"})) == (0, 0)
 
 
-def test_separate_series_by_hand():
+@pytest.mark.parametrize("gain", [0.08, 0.09, 0.1, 0.11, 0.12])
+def test_separate_series_by_hand(gain):
     from scipy.stats import ttest_1samp
 
-    f = fake_forecasts(gain=0.12)
+    f = fake_forecasts(gain)
     scored = f.dropna()
     x, y = (scored["outcome"] / scored[m] for m in ("adjusted VIX", "HAR+VIX"))
     d = (x - np.log(x) - y + np.log(y)).to_numpy()
@@ -258,6 +313,22 @@ def test_a_real_link_is_found_and_an_absent_one_is_not():
     assert fr.cndr_out_of_sample(table, days) < 0.02
 
 
+def test_slope_allows_for_42_lags():
+    import statsmodels.api as sm
+
+    signal, level, rate, days = linked()
+    table = fr.cndr_table(signal, level, rate, days)
+    fit = sm.OLS(table["excess"], sm.add_constant(table["signal"])).fit(
+        cov_type="HAC", cov_kwds={"maxlags": 42, "use_correction": True}
+    )
+    assert fr.cndr_slopes(table, days)[0].t == pytest.approx(fit.tvalues["signal"])
+
+
+def test_an_outcome_beyond_the_data_has_no_end():
+    ends = fr._outcome_end(CALENDAR[-25:], CALENDAR, 21)
+    assert ends.iloc[3] == CALENDAR[-1] and ends.iloc[4:].isna().all()
+
+
 def test_cndr_periods():
     signal, level, rate, days = linked(n=len(CALENDAR))
     slopes = {s.name.split(" (")[0]: s for s in fr.cndr_slopes(fr.cndr_table(signal, level, rate, days), days)}
@@ -267,14 +338,13 @@ def test_cndr_periods():
     assert slopes["from the launch of CNDR on"].n == len(days) - 22 - launch
 
 
-def test_out_of_sample_uses_only_finished_returns(monkeypatch):
-    """Changing the returns of the last signals must not change the forecasts before they are known."""
-    monkeypatch.setattr(fr, "CNDR_START", 300)
-    signal, level, rate, days = linked(n=400)
+def test_out_of_sample_uses_only_finished_returns():
+    """Each regression again with polyfit, on returns that were over by the day of the forecast."""
+    signal, level, rate, days = linked(n=1500)
     table = fr.cndr_table(signal, level, rate, days)
     x, y = table["signal"].to_numpy(), table["excess"].to_numpy()
     top = bottom = 0.0
-    for i in range(300, len(x)):
+    for i in range(1260, len(x)):
         slope, constant = np.polyfit(x[: i - 21], y[: i - 21], 1)  # the last one is day i - 22
         top += (y[i] - constant - slope * x[i]) ** 2
         bottom += (y[i] - y[: i - 21].mean()) ** 2
@@ -322,6 +392,34 @@ def test_report_says_yes_when_past_prices_really_help(reports):
     text = reports["vix is noisy"]
     assert "**Yes.** HAR+VIX forecast better" in text
     assert "- could not be checked with a second source" in text
+
+
+def test_numbers_in_the_report(monkeypatch):
+    """Every number stands under the right heading. GARCH is replaced to save time."""
+    texts = fake_files(noise=1.0)
+    series = {k: fd.parse(texts[s], c) for k, (_, s, c) in fd.SOURCES.items()}
+    panel = fr.build_panel(series["sp500"], series["vix"]["close"])
+    forecasts, _ = fr.walk_forward(panel, "2020-01-01", garch=False)
+    forecasts.insert(3, "GARCH", forecasts["HAR"] * 1.5)
+    real = fr.walk_forward
+
+    def fake(p, first, garch=True):
+        return (forecasts, 7) if garch else real(p, first, garch)
+
+    monkeypatch.setattr(fr, "walk_forward", fake)
+    text = fr.run(series, {}, first="2020-01-01")
+    cells = [[c.strip() for c in line.strip("|").split("|")] for line in text.splitlines() if line.startswith("|")]
+    header, row = cells[0], cells[2]
+    whole = fr.compare_periods(forecasts, panel.rows.index)[0]
+    assert row[0] == "whole period" and row[1] == str(whole.n)
+    assert {m: row[header.index(m)] for m in fr.MODELS} == {m: f"{whole.loss[m]:.4f}" for m in fr.MODELS}
+    assert len(set(row[2:7])) == 5
+    assert f"({whole.test.gain / whole.loss['adjusted VIX']:.2%} of its loss), t = {whole.test.t:.2f}" in text
+    table = fr.cndr_table(fr.gap_signal(forecasts), series["cndr"]["cndr"], series["tbill"]["close"], panel.rows.index)
+    error = -fr.cndr_out_of_sample(table, panel.rows.index)
+    assert abs(error) > 1e-4 and f"changes the squared error by {error:+.2%} against" in text
+    assert "GARCH fits that did not converge: 7" in text
+    assert "the pre-test of 2026-12-24 had tried 5 forecasts" in text
 
 
 def test_command_line(tmp_path, monkeypatch, capsys):

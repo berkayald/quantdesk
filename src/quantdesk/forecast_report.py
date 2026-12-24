@@ -339,6 +339,8 @@ def run(series: dict[str, pd.DataFrame], notes: dict[str, str], first: str = "20
         "",
         f"{len(MODELS)} models, 1 main comparison, 2 side comparisons, 1 check with yesterday's VIX and "
         f"{len(slopes)} regressions on CNDR. All were fixed in advance.",
+        "Before that, the pre-test of 2026-12-24 had tried 5 forecasts, 1 comparison of HAR+VIX with the adjusted VIX",
+        "and 1 regression on CNDR, on data that the period since 2023-12-21 covers again.",
         "",
         f"Code: {code_version()}",
     ]

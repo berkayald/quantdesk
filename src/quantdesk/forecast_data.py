@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import urllib.request
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from io import StringIO
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -42,9 +42,11 @@ def parse(text: str, columns: tuple[str, ...], today: date | None = None) -> pd.
     if df.index.has_duplicates:
         day = df.index[df.index.duplicated()][0]
         raise ValueError(f"two different values for {day.date()}")
+    if today is not None:
+        df = df[df.index < pd.Timestamp(today)]
     if df.empty:
         raise ValueError("no rows")
-    return df if today is None else df[df.index < pd.Timestamp(today)]
+    return df
 
 
 def _download(source: str) -> str:
@@ -62,23 +64,26 @@ def _download(source: str) -> str:
         return answer.read().decode("utf-8-sig")
 
 
-def load(root: Path, refresh: bool = False, download=_download) -> tuple[dict[str, pd.DataFrame], dict[str, str]]:
+def load(
+    root: Path, refresh: bool = False, download=_download, now: datetime | None = None
+) -> tuple[dict[str, pd.DataFrame], dict[str, str]]:
     """The series, and one line about each file. A series that is optional and unavailable is left out.
 
     Files that exist are used as they are, so a second run gives the same result; ``refresh`` replaces them.
-    A download is checked before it is saved, so a bad answer never overwrites a good file.
+    A download is checked before it is saved, so a bad answer never overwrites a good file. Only days that
+    were over at the time of the download are saved: a half-finished day in the file would look complete to
+    every later run.
     """
     folder = root / "forecast"
-    today = datetime.now(ZoneInfo("America/New_York")).date()
+    today = (now or datetime.now(timezone.utc)).astimezone(ZoneInfo("America/New_York")).date()
     series, notes = {}, {}
     for name, (file, source, columns) in SOURCES.items():
         path = folder / file
         try:
             if refresh or not path.exists():
-                text = download(source)
-                parse(text, columns, today)
+                finished = parse(download(source), columns, today)
                 folder.mkdir(parents=True, exist_ok=True)
-                path.write_text(text, encoding="utf-8", newline="\n")
+                path.write_text(finished.to_csv(lineterminator="\n"), encoding="utf-8", newline="\n")
             df = parse(path.read_text(encoding="utf-8-sig"), columns, today)
         except Exception as exc:  # any library or network error
             if name in OPTIONAL:

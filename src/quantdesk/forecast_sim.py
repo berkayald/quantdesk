@@ -81,6 +81,19 @@ def one_run(seed: int, phi: float, noise: float, n: int = DAYS, start: int = STA
     return dm.t, dm.gain, float(base.mean())
 
 
+def cndr_run(seed: int, phi: float, n: int = DAYS - START) -> tuple[bool, bool]:
+    """The CNDR regression with a signal that has nothing to do with the returns: p < 0.05, and a false yes."""
+    from .forecast_report import _slope, cndr_table, predicts
+
+    rng = np.random.default_rng([seed, round(phi * 1000)])
+    days = pd.bdate_range("2000-01-03", periods=n)
+    signal = pd.Series(_ar1(rng, n, phi, 0.3), index=days)
+    returns = 0.004 * rng.standard_t(4, n) / np.sqrt(2)  # daily standard deviation 0.4%, fat tails
+    table = cndr_table(signal, pd.Series(100 * np.cumprod(1 + returns), index=days), signal * 0 + 3, days)
+    result = _slope("", table, LAGS)
+    return result.p < 0.05, predicts(result)
+
+
 _DAYS_POOL: list = []
 
 
@@ -113,7 +126,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--runs", type=int, default=2000, help="histories per case")
     p.add_argument("--power-runs", type=int, default=500, help="histories per case for the power")
     p.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
+    p.add_argument("--part", choices=("forecast", "cndr", "all"), default="all", help="which question to simulate")
     a = p.parse_args(argv)
+    if a.part != "forecast":
+        print("CNDR regression with an unrelated signal")
+        print("persistence  p < 0.05  false yes")
+        with ProcessPoolExecutor(a.jobs) as workers:
+            for phi in PERSISTENCE:
+                r = np.array(list(workers.map(partial(cndr_run, phi=phi), range(a.runs), chunksize=20)))
+                print(f"{phi:<11}  {r[:, 0].mean():>8.1%}  {r[:, 1].mean():>9.1%}", flush=True)
+    if a.part == "cndr":
+        return 0
     with ProcessPoolExecutor(a.jobs) as workers:
 
         def repeat(phi: float, noise: float, runs: int) -> np.ndarray:

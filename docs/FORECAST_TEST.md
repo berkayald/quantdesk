@@ -54,7 +54,8 @@ whole period. How 2008 and 2020 went is common knowledge too, so the choice of m
 | 13-week Treasury bill rate (`^IRX`) | Yahoo Finance | Interest in the CNDR return |
 | S&P 500 (`^spx`) | Stooq | Check only |
 
-Opening prices are not used. Values of the current day in New York are dropped, because the day may not be over.
+Opening prices are not used. Values of the current day in New York are dropped before a file is saved, because the day
+may not be over.
 
 **Closing times differ.** The S&P 500 closes at 16:00 New York time and the VIX at 16:15, so models with the VIX may
 know 15 minutes more. A side check repeats the main comparison with the VIX of the day before in both models. It does
@@ -155,8 +156,9 @@ loss is limited.
 - **Signal:** `ln(VIX^2) - ln(HAR+VIX forecast)` at the close of day t, whatever the answer to the first question.
 - **Outcome:** the CNDR return from the close of t+1 to the close of t+22, less interest.
 - **Test:** regression of the outcome on the signal, Newey-West with 42 lags. Yes needs a positive slope and p < 0.05:
-  whoever sells dear options should earn more. With an unrelated signal of similar persistence, 300 simulated histories
-  gave p < 0.05 in 6% and a false yes in 2 to 3%.
+  whoever sells dear options should earn more. With an unrelated signal (persistence 0.97 to 0.99, 2,000 histories each)
+  p is below 0.05 in 7.0% to 8.2% and the false yes comes in 3.9% to 4.1% instead of 2.5%, so a p-value just below 0.05
+  is weak evidence. To repeat it: `python -m quantdesk.forecast_sim --part cndr`.
 - **Out of sample:** is a forecast with the signal better than the past mean? The first forecast comes after 1,260 days.
 - **Own rows:** the pre-test period and the time before it, 2008, 2020, and before and after the launch of the index on
   2015-08-03. Its earlier history was calculated afterwards.
