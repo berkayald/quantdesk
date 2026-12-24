@@ -15,6 +15,8 @@
 - `quantdesk capture` records the next four standard monthly expiries on a fixed grid of strikes (`--step`) and follows
   every contract it has recorded until its last trading day, however far the price moves. One trading class per expiry.
   `--max-contracts` limits the new contracts, `--max-total` all of them.
+- `quantdesk capture` requests the price of an underlying up to three times, 20 seconds each, before it gives up, and
+  then shows what TWS said. In the first run against a real TWS the price of SPY was missing in two of three runs.
 - CI run on Windows.
 - CI run on Python 3.10 with the oldest allowed version of every dependency.
 - README notes on known limits of the bootstrap, the volatility cap and the rotation backtest.
