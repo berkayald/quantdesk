@@ -1,0 +1,92 @@
+# quantdesk
+
+A personal quant research desk in Python. One command turns daily prices into a research report:
+technical and order-flow indicators, volatility estimators, a GARCH(1,1)-t model, tests for
+predictability, Monte Carlo price paths and a scan of option strategies held for a few days.
+
+```bash
+quantdesk report NASA --expiry 2027-03-19 --iv 0.51
+```
+
+It grew out of real trade analyses (MagnaChip, Nvidia, a space-sector ETF) and is being extended
+step by step into a research tool and an MSc thesis on whether news sentiment improves volatility
+forecasts. See the [roadmap](docs/ROADMAP.md).
+
+> Research and education only. Model prices are not market quotes and nothing here is investment advice.
+
+## What it does
+
+| Module | Contents | Concepts |
+|---|---|---|
+| `data` | Daily OHLCV from Yahoo Finance or any CSV | One clean data shape for everything else |
+| `indicators` | RSI, z-score, %B, stochastic, MFI, Chaikin money flow, OBV, ATR, VWAP, volume profile | Overbought/oversold, buyer vs seller pressure, where holders' cost basis sits |
+| `volatility` | Close-to-close, Parkinson, Garman-Klass, GARCH(1,1) with Student-t errors | Volatility clustering, fat tails, persistence |
+| `stats` | Ljung-Box, Lo-MacKinlay variance ratio, bootstrap event study | Is there any predictability, or is it a random walk? |
+| `montecarlo` | GBM, stationary block bootstrap, GARCH-t paths; touch probabilities | Risk and dispersion, not direction (paths are martingales by default) |
+| `options` | Black-Scholes prices and Greeks, implied volatility, strategies, hold-and-sell evaluation | Put-call parity, theta/vega trade-offs, spreads vs single calls |
+| `report` / `cli` | Markdown report and command line | Reproducible research |
+
+## Install
+
+Python 3.10 or newer.
+
+```bash
+git clone https://github.com/berkayald/quantdesk.git
+cd quantdesk
+python -m venv .venv
+.venv\Scripts\activate        # Windows  (macOS/Linux: source .venv/bin/activate)
+pip install -e ".[data,dev]"
+```
+
+## Use
+
+```bash
+# download two years from Yahoo Finance and print the report
+quantdesk report NVDA
+
+# add an option scan: expiry and at-the-money implied volatility
+quantdesk report NASA --expiry 2027-03-19 --iv 0.51 --hold 8 --out reports/nasa.md
+
+# work offline from your own CSV (columns: date, open, high, low, close, volume)
+quantdesk report MX --csv data/mx.csv
+```
+
+From Python:
+
+```python
+from quantdesk import data, options, report
+
+df = data.load_prices("NASA")
+rep = report.build_report(df, "NASA")
+print(rep.to_markdown())
+
+spread = options.bull_call_spread(20, 24)
+print(spread.greeks(S=21.14, T=87 / 365, r=0.0375, sigma=0.51))
+```
+
+## Method notes
+
+- **Monte Carlo without drift.** Each simulator removes the mean so that the expected price stays
+  at today's level. The median still drifts down when volatility is high (volatility drag); that is
+  arithmetic, not a forecast.
+- **Bootstrap.** Historical daily returns are resampled in blocks of random length (mean 10 days),
+  which keeps fat tails and volatility clustering that a normal distribution misses.
+- **GARCH-t.** Near-integrated fits (persistence close to 1) can explode, so conditional volatility
+  is capped at 200% a year in simulation. Treat it as the stress case.
+- **Options.** Strategies are bought at model mid plus half the bid/ask spread per leg, marked to
+  model after the holding period and sold at mid minus half the spread. A flat implied volatility is
+  assumed unless you change it; real quotes include skew.
+
+## Development
+
+```bash
+ruff check .
+pytest -q
+```
+
+Continuous integration runs both on every push. Contributions follow one issue, one branch, one pull
+request; see [docs/LEARNING.md](docs/LEARNING.md) for the issues planned for the next releases.
+
+## License
+
+MIT

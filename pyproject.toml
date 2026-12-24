@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "quantdesk"
+version = "0.1.0"
+description = "A personal quant research desk: indicators, volatility models, Monte Carlo and option strategy analysis from the command line."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Berkay Aldirmaz" }]
+dependencies = [
+  "numpy>=1.26",
+  "pandas>=2.1",
+  "scipy>=1.11",
+  "statsmodels>=0.14",
+  "arch>=6.2",
+  "tabulate>=0.9",
+]
+
+[project.optional-dependencies]
+data = ["yfinance>=0.2.40"]
+ibkr = ["ib_async>=1.0"]
+dev = ["pytest>=8", "ruff>=0.5"]
+
+[project.scripts]
+quantdesk = "quantdesk.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/quantdesk"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
