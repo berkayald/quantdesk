@@ -28,6 +28,7 @@ forecasts. See the [roadmap](docs/ROADMAP.md).
 | `options` | Black-Scholes prices and Greeks, implied volatility, strategies, hold-and-sell evaluation | Put-call parity, theta/vega trade-offs, spreads vs single calls |
 | `rotation` | Monthly theme rotation: momentum ranking, trend filter, costs, random-pick test | Does following the money beat simply holding the market? |
 | `storage` | Option chains with bid, ask, implied volatility and Greeks in Parquet files, read with DuckDB | Point-in-time data: what was known when, and how good the quote was |
+| `ibkr` | Records option chains from Interactive Brokers, read-only | Bid, ask and delay of real quotes |
 | `report` / `cli` | Markdown report and command line | Reproducible research |
 
 ## Install
@@ -79,12 +80,20 @@ from quantdesk import storage
 
 # or set QUANTDESK_DATA_DIR once and leave out root; a folder inside a git repository is refused
 storage.write_chain(quotes, underlying="SPX", captured_at=datetime.now(timezone.utc), source="ibkr",
-                    exchange_tz="America/New_York", contracts_requested=500, root="D:/market-data")
+                    exchange_tz="America/New_York", contracts_requested=500, theta_unit="calendar_day",
+                    vega_unit="point", units_verified=False, root="D:/market-data")
 storage.read_daily("SPX", at=time(15, 45), root="D:/market-data")  # the chain closest to 15:45 New York time
 ```
 
-`quotes` is a DataFrame with one row per contract; `storage.SCHEMA` lists the fields. Downloading chains is not part
-of the package yet.
+`quotes` is a DataFrame with one row per contract; `storage.SCHEMA` lists the fields.
+
+Record chains from a running TWS or IB Gateway (read-only; see [docs/IBKR.md](docs/IBKR.md) for the setup):
+
+```bash
+pip install -e ".[ibkr]"
+quantdesk capture SPY SPX:IND:CBOE --strikes 0.97 1.03 --dry-run   # expiries, contracts and time
+quantdesk capture SPY SPX:IND:CBOE --strikes 0.97 1.03
+```
 
 ## Skills
 
@@ -120,9 +129,14 @@ time. The first one is [theme-rotation](skills/theme-rotation/SKILL.md).
 
 - **Stored chains.** Every chain is one file that never changes. Each quote says whether it was live, frozen, delayed
   or delayed and frozen, and which option price its implied volatility comes from. Missing values stay missing. Bad
-  quotes (bid above ask, a negative price, a zero ask) are kept and named in `quote_issues`, so filter on it.
-  `session_date` is the date at the exchange when the chain was captured; a frozen quote can be older, which only
-  `quote_time` shows. Compare `quote_time` with `underlying_quote_time` before using an implied volatility.
+  quotes (bid above ask, a negative price, a zero ask, a price without its time) are kept and named in
+  `quote_issues`, so filter on it. `quote_delay` says how far a price was behind the market, and
+  `quote_types=["live"]` reads live quotes only. Theta is per share and calendar day, vega per share and volatility
+  point; `greek_units` says whether the units of the source were checked.
+  `session_date` is the date at the exchange when the chain was captured; a frozen quote can be older, as
+  `quote_delay` says. A chain is complete if `contracts_received` plus `contracts_unlisted` (the source knows no such
+  contract) equals `contracts_requested`. `quote_time_basis` says whether a time is that of the exchange or of the
+  arrival; Interactive Brokers gives no time for bid and ask. Compare `quote_time` with `underlying_quote_time` before using an implied volatility.
 
 ## Development
 

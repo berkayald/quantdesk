@@ -2,6 +2,7 @@
 
 import os
 from datetime import date, datetime, time, timedelta, timezone
+from itertools import product
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -33,7 +34,7 @@ def chain(**changes) -> pd.DataFrame:
         "trading_class": ["SPX", "SPX", "SPX", "SPXW"],
         "currency": ["USD"] * 4,
         "bid": [150.1, 40.2, 90.3, None],
-        "ask": [151.1, 41.2, 91.3, 81.4],
+        "ask": [151.1, 41.2, 91.3, None],
         "bid_size": [10, 11, 12, None],
         "ask_size": [20, 21, 22, 0],
         "quote_type": ["live", "frozen", "delayed", "delayed_frozen"],
@@ -50,13 +51,16 @@ def chain(**changes) -> pd.DataFrame:
         "exercise_style": ["european", "european", "american", None],
         "settlement": ["AM", "AM", "PM", None],
         "last_trade_date": [date(2027, 1, 14), date(2027, 1, 14), date(2027, 1, 15), None],
+        "quote_time_basis": ["exchange", "received", "received", None],
+        "underlying_quote_time_basis": ["received", "received", "exchange", "received"],
+        "iv_underlying_price": [6001.25, 6001.5, 6001.7, None],
     }
     return pd.DataFrame({**rows, **changes})
 
 
 def write(root, quotes=None, **changes) -> Path:
     given = dict(underlying="SPX", captured_at=WHEN, source="ibkr", exchange_tz="America/New_York",
-                 contracts_requested=4)
+                 contracts_requested=4, theta_unit="calendar_day", vega_unit="point", units_verified=True)
     return storage.write_chain(chain() if quotes is None else quotes, root=root, **{**given, **changes})
 
 
@@ -82,9 +86,13 @@ def test_round_trip_keeps_values_types_and_time_zone(tmp_path):
                 assert a == b, name
     fixed = {"underlying": "SPX", "source": "ibkr", "exchange_tz": "America/New_York", "contracts_requested": 4,
              "contracts_received": 4, "quote_issues": "", "session_date": pd.Timestamp("2026-12-24"),
-             "captured_at": pd.Timestamp("2026-12-24 20:45", tz="UTC")}  # fmt: skip
+             "captured_at": pd.Timestamp("2026-12-24 20:45", tz="UTC"), "underlying_quote_delay": "none",
+             "contracts_unlisted": 0}  # fmt: skip
     for name, value in fixed.items():
         assert (got[name] == value).all(), name
+    assert got["quote_delay"].to_list() == ["none", "since the close", "15-20 min", "since the close"]
+    assert got["greek_units"].to_list()[:3] == ["verified"] * 3 and pd.isna(got["greek_units"][3])
+    assert set(expected) | set(fixed) | {"quote_delay", "greek_units"} == set(got)
 
 
 def test_types_do_not_depend_on_the_data(tmp_path):
@@ -115,7 +123,9 @@ def test_stored_schema_is_fixed():
         "ask": number, "bid_size": whole, "ask_size": whole, "quote_type": text, "quote_time": utc,
         "quote_issues": text, "iv": number, "delta": number, "gamma": number, "theta": number, "vega": number,
         "iv_basis": text, "open_interest": whole, "volume": whole, "contract_id": whole, "exercise_style": text,
-        "settlement": text, "last_trade_date": day,
+        "settlement": text, "last_trade_date": day, "quote_time_basis": text, "underlying_quote_time_basis": text,
+        "quote_delay": text, "underlying_quote_delay": text, "greek_units": text, "contracts_unlisted": whole,
+        "iv_underlying_price": number,
     }  # fmt: skip
 
 
@@ -223,6 +233,7 @@ def test_one_contract_with_two_prices_is_an_error(tmp_path):
         {"multiplier": 10},
         {"right": "P"},
         {"strike": 5905.0},
+        {"strike": 5900.5},
         {"expiry": date(2027, 1, 16)},
     ],
 )
@@ -333,6 +344,18 @@ def test_every_kind_of_missing_value_is_stored_as_missing(tmp_path, empty):
         ({"bid": -1.0, "ask": None}, "bid_negative"),
         ({"iv": 0.0}, "iv_not_positive"),
         ({"ask": np.inf}, "not_finite"),
+        ({"iv": np.inf}, "not_finite"),
+        ({"delta": -np.inf}, "not_finite"),
+        ({"gamma": np.inf}, "not_finite"),
+        ({"theta": -np.inf}, "not_finite"),
+        ({"vega": np.inf}, "not_finite"),
+        ({"quote_time": None}, "time_missing"),
+        ({"quote_time": None, "ask": None}, "time_missing"),
+        ({"quote_time": None, "bid": None}, "time_missing"),
+        ({"quote_time": None, "bid": None, "ask": None}, ""),  # no price, so no time to miss
+        ({"underlying_quote_time": None}, "underlying_time_missing"),
+        ({"underlying_quote_time": None, "underlying_last": None, "underlying_ask": 1.0}, "underlying_time_missing"),
+        ({"underlying_quote_time": None, "underlying_last": None}, ""),
         ({"underlying_bid": 11.0, "underlying_ask": 10.0}, "underlying_crossed"),
         ({"underlying_bid": -1.0, "underlying_ask": 0.0}, "underlying_bid_negative;underlying_ask_not_positive"),
         ({"underlying_last": 0.0}, "underlying_last_not_positive"),
@@ -391,7 +414,7 @@ def test_contract_terms_must_be_known(tmp_path, name):
 @pytest.mark.parametrize(
     "change, message",
     [
-        ({"right": "call"}, "right"),
+        ({"right": "call"}, "column 'right' must be one of"),
         ({"strike": 0.0}, "strike"),
         ({"strike": np.inf}, "strike"),
         ({"multiplier": -100}, "multiplier"),
@@ -401,6 +424,10 @@ def test_contract_terms_must_be_known(tmp_path, name):
         ({"exercise_style": "bermudan"}, "exercise_style"),
         ({"iv_basis": "mid"}, "iv_basis"),
         ({"trading_class": " "}, "trading_class"),
+        ({"quote_time_basis": "sent"}, "column 'quote_time_basis' must be one of"),
+        ({"underlying_quote_time_basis": "sent"}, "column 'underlying_quote_time_basis' must be one of"),
+        ({"quote_time_basis": None}, "quote_time needs a quote_time_basis"),
+        ({"underlying_quote_time_basis": None}, "underlying_quote_time needs a"),
     ],
 )
 def test_values_of_the_wrong_kind_are_refused(tmp_path, change, message):
@@ -420,8 +447,27 @@ def test_columns_must_match_the_schema(tmp_path):
         write(tmp_path, pd.concat([chain(), chain()[["bid"]]], axis=1))
 
 
+@pytest.mark.parametrize("theta, theta_factor", [("calendar_day", 1), ("trading_day", 252 / 365), ("year", 1 / 365)])
+@pytest.mark.parametrize("vega, vega_factor", [("point", 1), ("unit", 0.01)])
+def test_greeks_are_stored_in_one_unit(tmp_path, theta, theta_factor, vega, vega_factor):
+    """A year holds 365 calendar days and about 252 trading days; a volatility of 1 is 100 points."""
+    write(tmp_path, theta_unit=theta, vega_unit=vega)
+    got = storage.read_chains("SPX", root=tmp_path)
+    np.testing.assert_allclose(got["theta"][:3], np.array([-1.1, -1.2, -1.3]) * theta_factor)
+    np.testing.assert_allclose(got["vega"][:3], np.array([5.1, 5.2, 5.3]) * vega_factor)
+    assert pd.isna(got["theta"][3]) and got["delta"][0] == 0.61
+
+
+def test_units_must_be_known_and_unchecked_ones_are_visible(tmp_path):
+    for change in ({"theta_unit": "day"}, {"vega_unit": None}):
+        with pytest.raises(ValueError, match=next(iter(change))):
+            write(tmp_path, **change)
+    write(tmp_path, units_verified=False)
+    assert storage.read_chains("SPX", root=tmp_path)["greek_units"].to_list()[:3] == ["unverified"] * 3
+
+
 def test_optional_columns_may_be_absent(tmp_path):
-    names = ["volume", "contract_id", "exercise_style", "settlement", "last_trade_date"]
+    names = ["volume", "contract_id", "exercise_style", "settlement", "last_trade_date", "iv_underlying_price"]
     write(tmp_path, chain().drop(columns=names))
     assert storage.read_chains("SPX", root=tmp_path)[names].isna().all().all()
 
@@ -430,8 +476,17 @@ def test_incomplete_chain_is_visible(tmp_path):
     write(tmp_path, contracts_requested=500)
     got = storage.read_chains("SPX", root=tmp_path)
     assert (got["contracts_requested"] == 500).all() and (got["contracts_received"] == 4).all()
+    write(tmp_path, underlying="C", contracts_requested=500, contracts_unlisted=496)
+    assert (storage.read_chains("C", root=tmp_path)["contracts_unlisted"] == 496).all()
+    with pytest.raises(ValueError, match="4 contracts received and 497 not listed, but only 500 requested"):
+        write(tmp_path, underlying="B", contracts_requested=500, contracts_unlisted=497)
+    with pytest.raises(ValueError, match="contracts_unlisted must be"):
+        write(tmp_path, underlying="B", contracts_unlisted=-1)
     with pytest.raises(ValueError, match="4 contracts received, but only 3 requested"):
         write(tmp_path, underlying="B", contracts_requested=3)
+    for wrong in (4.5, 4.0, None, True, "4"):
+        with pytest.raises(ValueError, match="contracts_requested must be a whole number"):
+            write(tmp_path, underlying="B", contracts_requested=wrong)
     with pytest.raises(ValueError, match="no contracts"):
         write(tmp_path, chain().iloc[:0], underlying="B")
 
@@ -566,6 +621,69 @@ def test_read_by_session_date(tmp_path):
     assert days() == [24, 25, 26, 27]
     assert days(start=date(2026, 12, 25), end=date(2026, 12, 26)) == [25, 26]
     assert days(start=date(2026, 12, 27)) == [27] and days(end=date(2026, 12, 24)) == [24]
+
+
+def test_date_range_means_exchange_days(tmp_path):
+    """Three evenings in New York; in UTC each of them is already the next day."""
+    for day in (22, 23, 24):
+        write(tmp_path, captured_at=datetime(2026, 12, day, 20, 30, tzinfo=NEW_YORK))
+    one = {"start": date(2026, 12, 23), "end": date(2026, 12, 23)}
+    chains, daily = (storage.read_chains, lambda *a, **k: storage.read_daily(*a, time(16), **k))
+    for got in (chains("SPX", root=tmp_path, **one), daily("SPX", root=tmp_path, **one)):
+        assert len(got) == 4 and (got["session_date"] == pd.Timestamp("2026-12-23")).all()
+        assert (got["captured_at"] == pd.Timestamp("2026-12-24 01:30", tz="UTC")).all()
+
+
+def test_rows_come_in_a_fixed_order(tmp_path):
+    one = chain().iloc[[0]]
+    expiries = (date(2027, 1, 15), date(2027, 2, 15))
+    terms = list(product(expiries, (5900.0, 5905.0), "CP", ("SPX", "SPXW")))
+    names = ["expiry", "strike", "right", "trading_class"]
+    rows = pd.concat([one.assign(**dict(zip(names, t, strict=True))) for t in terms])
+    write(tmp_path, rows.sample(frac=1, random_state=3), contracts_requested=16)
+    got = storage.read_chains("SPX", root=tmp_path)
+    assert list(zip(got["expiry"].dt.date, got["strike"], got["right"], got["trading_class"], strict=True)) == terms
+
+
+def test_only_the_wanted_quote_types(tmp_path):
+    write(tmp_path)
+    for wanted in (["live"], ["delayed", "frozen"], storage.QUOTE_TYPES):
+        assert set(storage.read_chains("SPX", root=tmp_path, quote_types=wanted)["quote_type"]) == set(wanted)
+    for wrong in ("live", [], ["real"]):
+        with pytest.raises(ValueError, match="quote_types"):
+            storage.read_chains("SPX", root=tmp_path, quote_types=wrong)
+
+
+def test_daily_choice_can_ignore_delayed_chains(tmp_path):
+    """The delayed chain is closer to 15:45, but its prices are from about 15:30."""
+    write(tmp_path, chain(quote_type="delayed"))
+    write(tmp_path, chain(quote_type="live"), captured_at=WHEN + timedelta(minutes=1))
+    both = storage.read_daily("SPX", time(15, 45), root=tmp_path)
+    assert (both["minutes_from_target"] == 0).all() and (both["quote_delay"] == "15-20 min").all()
+    live = storage.read_daily("SPX", time(15, 45), root=tmp_path, quote_types=["live"])
+    assert len(live) == 4 and (live["minutes_from_target"] == 1).all() and (live["quote_type"] == "live").all()
+
+
+@pytest.mark.parametrize("damage", ["half", "middle", "empty"])
+def test_damaged_file_is_named(tmp_path, damage):
+    write(tmp_path)
+    bad = write(tmp_path, captured_at=WHEN + timedelta(days=1))
+    content = bad.read_bytes()
+    middle = content[:4] + b"\xff" * (len(content) // 2) + content[4 + len(content) // 2 :]
+    bad.write_bytes({"half": content[: len(content) // 2], "middle": middle, "empty": b""}[damage])
+    for read in (storage.read_chains, lambda *a, **k: storage.read_daily("SPX", time(12), **k)):
+        with pytest.raises(OSError, match="damaged files.*20261225T204500Z_ibkr"):
+            read("SPX", root=tmp_path)
+        with pytest.warns(UserWarning, match="skipped.*20261225T204500Z_ibkr"):
+            got = read("SPX", root=tmp_path, skip_damaged=True)
+        assert len(got) == 4 and (got["session_date"] == pd.Timestamp("2026-12-24")).all()
+        with pytest.warns(UserWarning):  # the selection still counts
+            assert read("SPX", root=tmp_path, skip_damaged=True, start=date(2026, 12, 25)).empty
+        with pytest.warns(UserWarning):
+            assert set(read("SPX", root=tmp_path, skip_damaged=True, quote_types=["live"])["quote_type"]) == {"live"}
+    files(tmp_path)[0].write_bytes(b"")
+    with pytest.raises(OSError, match="20261224.*20261225"):  # nothing left to read
+        storage.read_chains("SPX", root=tmp_path, skip_damaged=True)
 
 
 def test_unknown_underlying_is_an_error(tmp_path):

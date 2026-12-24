@@ -35,8 +35,8 @@ Three gates before any real money, in this order:
 
 | Block | Done | Planned |
 |---|---|---|
-| 1 Data | Daily prices (Yahoo, CSV) | IBKR chains v0.3; GDELT, Finnhub, FRED v0.5; LSEG v0.6 |
-| 2 Storage | Option chains in Parquet, read with DuckDB | Daily recording from IBKR v0.3 |
+| 1 Data | Daily prices (Yahoo, CSV); option chains from IBKR | GDELT, Finnhub, FRED v0.5; LSEG v0.6 |
+| 2 Storage | Option chains in Parquet, read with DuckDB; recording with `quantdesk capture` | |
 | 3 Models | GARCH, Monte Carlo, option scanner on model prices, theme rotation | IV surface and real prices v0.3; HAR v0.4; news sentiment v0.5 |
 | 4 Validation | Theme backtest with costs and a random-pick test; size and power tests for the variance ratio and event study | Walk-forward, Diebold-Mariano and option backtest v0.4; news vs GARCH v0.6 |
-| 5 Outputs | Report and rotation commands, first skill | Positions and Greeks v0.3; journal and `option-check` v0.4; daily brief and stop alerts v0.5 |
+| 5 Outputs | Report, rotation and capture commands, first skill | Positions and Greeks v0.3; journal and `option-check` v0.4; daily brief and stop alerts v0.5 |
