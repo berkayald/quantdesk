@@ -46,4 +46,49 @@ def test_fit_garch_recovers_a_known_process():
     fit = volatility.fit_garch(pd.Series(x / 100))
     assert fit.alpha == pytest.approx(alpha, abs=0.03)
     assert fit.beta == pytest.approx(beta, abs=0.04)
+    assert fit.nu == pytest.approx(nu, rel=0.35)
+    assert fit.omega / (1 - fit.persistence) == pytest.approx(omega / (1 - alpha - beta), rel=0.25)
+    assert fit.last_return == pytest.approx(x[-1])
     assert fit.last_variance == pytest.approx(h, rel=0.1)  # h is now the true variance of the next day
+
+
+@pytest.mark.parametrize("estimator", [volatility.parkinson, volatility.garman_klass])
+def test_range_estimators_use_only_the_last_n_days(estimator):
+    calm = {"open": 100.0, "high": 101.0, "low": 99.5, "close": 100.5}
+    wild = {"open": 100.0, "high": 130.0, "low": 80.0, "close": 90.0}
+    assert estimator(pd.DataFrame([wild] * 5 + [calm] * 10), 10) == pytest.approx(estimator(pd.DataFrame([calm]), 1))
+    assert estimator(pd.DataFrame([wild] * 5 + [calm] * 10), 11) > 2 * estimator(pd.DataFrame([calm]), 1)
+
+
+def test_close_to_close_uses_only_the_last_n_returns():
+    returns = np.r_[0.3, -0.3, [0.01, -0.01] * 10]
+    close = pd.Series(np.exp(np.r_[0, np.cumsum(returns)]))
+    assert volatility.close_to_close(close, 20) == pytest.approx(0.01 * np.sqrt(20 / 19 * 252))
+    assert volatility.close_to_close(close, 21) > 0.5
+
+
+def test_non_stationary_garch_has_no_long_run_volatility():
+    fit = volatility.GarchFit(omega=0.05, alpha=0.2, beta=0.8, nu=6, last_variance=1.0, last_return=0.0)
+    assert np.isnan(fit.long_run_vol)
+    assert fit.forecast_variance(4) == pytest.approx([1.0, 1.05, 1.10, 1.15])  # grows by omega a day
+
+
+def test_summary_names_match_their_windows(prices):
+    """Each entry is recomputed with numpy from the raw columns and the window in its name."""
+    s = volatility.summary(prices)
+    r = np.diff(np.log(prices["close"].to_numpy()))
+    hl = np.log(prices["high"] / prices["low"]).to_numpy()[-20:] ** 2
+    co = np.log(prices["close"] / prices["open"]).to_numpy()[-20:] ** 2
+    n, z = len(r), (r - r.mean()) / r.std()
+    skew, kurt = (z**3).mean(), (z**4).mean() - 3
+    expected = {
+        "vol_cc20": r[-20:].std(ddof=1) * 252**0.5,
+        "vol_cc60": r[-60:].std(ddof=1) * 252**0.5,
+        "vol_all": r.std(ddof=1) * 252**0.5,
+        "vol_parkinson20": (hl.mean() / (4 * np.log(2)) * 252) ** 0.5,
+        "vol_gk20": ((hl / 2 - (2 * np.log(2) - 1) * co).mean() * 252) ** 0.5,
+        # bias-corrected sample skewness and excess kurtosis (Joanes and Gill, 1998)
+        "skew": skew * (n * (n - 1)) ** 0.5 / (n - 2),
+        "excess_kurtosis": ((n + 1) * kurt + 6) * (n - 1) / ((n - 2) * (n - 3)),
+    }
+    assert s == pytest.approx(expected)

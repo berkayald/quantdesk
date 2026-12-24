@@ -79,11 +79,16 @@ time. The first one is [theme-rotation](skills/theme-rotation/SKILL.md).
 
 - **Monte Carlo without drift.** Each simulator removes the mean so that the expected price stays
   at today's level. The median still drifts down when volatility is high (volatility drag); that is
-  arithmetic, not a forecast.
+  arithmetic, not a forecast. `touch` probabilities count daily closes only, so they are too low for orders that
+  trigger within the day: for a level 10% away, 40% volatility and 63 days, 55% instead of 60%.
 - **Bootstrap.** Historical daily returns are resampled in blocks of random length (mean 10 days),
   which keeps fat tails and volatility clustering that a normal distribution misses.
+  The mean is corrected day by day, which leaves the autocorrelation inside a block. The paths are therefore only
+  approximately martingales: at an autocorrelation of 0.1 or less the average price after 63 days was about 0.2%
+  off, but at 0.3 it was 7% too high.
 - **GARCH-t.** Near-integrated fits (persistence close to 1) can explode, so conditional volatility
-  is capped at 200% a year in simulation. Treat it as the stress case.
+  is capped at 200% a year in simulation. The cap applies from the second day; the first day uses the fitted
+  variance as it is, so it can be higher after an extreme move. Treat it as the stress case.
 - **Options.** Strategies are bought at model mid plus half the bid/ask spread per leg, marked to
   model after the holding period and sold at mid minus half the spread. A flat implied volatility is
   assumed unless you change it; real quotes include skew. The default half spread is 5 cents, which is
@@ -91,6 +96,9 @@ time. The first one is [theme-rotation](skills/theme-rotation/SKILL.md).
   Commissions default to 0.65 dollars per contract and side (Interactive Brokers' US rate for small volumes and
   premiums from 10 cents, checked in December 2026); change them with `--commission`. The minimum of 1 dollar per
   order and exchange and regulatory fees are not included. Days to expiry are counted from the last price in the data.
+- **Rotation.** Weights are reset to their target every day without a charge, while real holdings drift between
+  rebalances. In 20 synthetic markets this understated turnover by about 4%; the yearly return differed by 0.1
+  percentage points on average and 0.8 at most.
 - **Event study.** Neighbouring days share most of their forward return, so ten events in a row are not ten
   independent observations. The p-value compares the events with the same pattern moved to every other date.
 
@@ -101,7 +109,8 @@ ruff check .
 pytest -q
 ```
 
-Continuous integration runs both on every push. Contributions follow one issue, one branch, one pull
+Continuous integration runs both on every pull request and on every push to `main`. A second job runs the tests on
+Python 3.10 with the oldest allowed version of every dependency. Contributions follow one issue, one branch, one pull
 request; see [docs/LEARNING.md](docs/LEARNING.md) for the issues planned for the next releases.
 
 ## License
