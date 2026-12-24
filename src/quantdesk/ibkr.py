@@ -508,23 +508,25 @@ def nearest_expiries(listed: set[date], today: date, days: Sequence[int]) -> lis
 def monthly_expiries(listed: Iterable[date], today: date) -> list[date]:
     """The standard monthly expiries from ``today`` on, as last trading days.
 
-    Standard options expire on the third Friday. The last trading day is the Thursday before if that Friday
-    is a holiday, and for options settled in the morning, such as those of the class SPX.
+    Standard options expire on the third Friday, or on the Thursday before if that Friday is a holiday (as in
+    June 2027). Options settled in the morning, such as those of the class SPX, stop trading one day earlier:
+    on Thursday, or on Wednesday before such a holiday.
     """
     listed, found = set(listed), []
     for first in {e.replace(day=1) for e in listed}:
         friday = first + timedelta(days=(4 - first.weekday()) % 7 + 14)
-        found += [d for d in (friday, friday - timedelta(days=1)) if d in listed][:1]
+        found += [d for d in (friday - timedelta(days=n) for n in range(3)) if d in listed][:1]
     return sorted(d for d in found if d >= today)
 
 
 def choose_expiries(chains: Iterable, name: str, today: date, days: Sequence[int] | None = None) -> dict[date, str]:
     """Last trading days and the trading class recorded for each.
 
-    An expiry has one class only: the one called ``name`` if it has that expiry (SPX before SPXW). Without
+    An expiry has one class only: the one called ``name`` if it has that expiry, then that of the weeklies
+    settled at the close (SPX before SPXW), then any other. Without
     ``days`` the next ``MONTHS`` standard monthly expiries of that class are taken.
     """
-    chains = sorted(chains, key=lambda c: (c.tradingClass != name, c.tradingClass))
+    chains = sorted(chains, key=lambda c: (c.tradingClass != name, c.tradingClass != name + "W", c.tradingClass))
     classes: dict[date, str] = {}
     for chain in chains:
         for expiry in chain.expirations:
@@ -684,6 +686,9 @@ def run(
         say(f"{u.symbol}: price {plan.price:g}, last trading days and classes: {dates or 'none'}")
         if days is None and len(plan.expiries) < MONTHS:
             say(f"  NOTE only {len(plan.expiries)} standard monthly expiries are listed")
+        months = [12 * e.year + e.month for e in plan.expiries]
+        if days is None and months and months[-1] - months[0] >= len(months):
+            say("  NOTE no standard expiry is listed for a month in between; normal for many single stocks")
         if plan.others:
             also = ", ".join(f"{e} {'/'.join(sorted(names))}" for e, names in sorted(plan.others.items()))
             say(f"  and contracts recorded before with {also}")
@@ -693,6 +698,7 @@ def run(
         say(f"  {len(plan.recorded)} of them recorded before, {len(plan.distances)} new")
         if plan.delisted:
             say(f"  WARNING {plan.delisted} contracts recorded before are no longer listed, perhaps after a split")
+            failed = True
         if plan.unanswered:
             say(f"  WARNING no answer about {plan.unanswered} contracts; they will be missing")
             failed = True

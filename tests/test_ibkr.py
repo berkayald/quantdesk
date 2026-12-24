@@ -498,7 +498,7 @@ def third_friday(year, month):
     return [d for d in days if d.strftime("%a") == "Fri" or d.weekday() == 4][2]
 
 
-def test_monthly_expiries_are_third_fridays_or_the_thursday_before():
+def test_monthly_expiries_are_third_fridays_or_the_trading_day_before():
     today = date(2026, 1, 2)
     every_day = [today + timedelta(days=d) for d in range(720)]
     months = [(2026 + m // 12, m % 12 + 1) for m in range(23)]
@@ -510,9 +510,13 @@ def test_monthly_expiries_are_third_fridays_or_the_thursday_before():
     good_friday = date(2025, 4, 18)  # a third Friday without trading
     listed = [date(2025, 4, d) for d in range(14, 26) if d != good_friday.day] + [date(2025, 5, 16)]
     assert ibkr.monthly_expiries(listed, date(2025, 4, 1)) == [date(2025, 4, 17), date(2025, 5, 16)]
+    # settled in the morning before a holiday: 18 June 2027 is one, so SPX stops trading on Wednesday the 16th
+    for n, friday in enumerate(fridays):
+        spx = [f - timedelta(days=2 if f == friday else 1) for f in fridays]
+        assert ibkr.monthly_expiries(spx, today) == spx, n
     assert ibkr.monthly_expiries(every_day, fridays[0])[0] == fridays[0]  # the last trading day still counts
     assert ibkr.monthly_expiries(every_day, fridays[0] + timedelta(days=1))[0] == fridays[1]
-    assert ibkr.monthly_expiries([date(2026, 1, 9), date(2026, 1, 23), date(2026, 1, 14)], today) == []
+    assert ibkr.monthly_expiries([date(2026, 1, 9), date(2026, 1, 23), date(2026, 1, 13)], today) == []
 
 
 MONTHLY = [f"{third_friday(2027, m):%Y%m%d}" for m in range(1, 8)]
@@ -529,6 +533,18 @@ def test_defaults_are_four_monthly_expiries_and_a_fixed_grid(tmp_path):
     # 85% to 115% of 101 is 85.85 to 116.15
     assert set(got["strike"]) == {90.0, 95.0, 100.0, 105.0, 110.0, 115.0} and len(got) == 4 * 6 * 2
     assert "multiple of 5 from 85.85 to 116.15" in "\n".join(said)
+
+
+def test_a_holiday_on_the_third_friday_costs_no_month():
+    fake = flat()
+    index(fake, "SPX")
+    dates = ["20270520", "20270616", "20270715", "20270819", "20270916"]
+    fake.chains = [fake.chain("SPX", dates, "CBOE")]
+    assert [f"{e:%Y%m%d}" for e in make(fake).plan(SPX).expiries] == dates[:4]
+    assert "month in between" not in run(fake, days=None, underlyings=(SPX,), dry_run=True)[1]
+    fake.chains = [fake.chain("SPX", [d for d in dates if d[4:6] != "06"], "CBOE")]
+    code, said = run(fake, days=None, underlyings=(SPX,), dry_run=True)
+    assert code == 0 and "month in between" in said  # never silently
 
 
 def test_the_grid_does_not_move_with_the_price():
@@ -752,7 +768,7 @@ def test_recorded_contracts_come_first(tmp_path):
 
 def test_a_recorded_contract_that_vanished_is_named(tmp_path):
     code, said, got = second_day(flat(listed=(90.0, 100.0, 105.0, 110.0)), tmp_path)
-    assert "2 contracts recorded before are no longer listed" in said and code == 0
+    assert "2 contracts recorded before are no longer listed" in said and code == 1  # also for a scheduled task
     assert (got["contracts_unlisted"] == 2).all() and 95.0 not in set(got["strike"])
 
 
@@ -811,6 +827,65 @@ def test_dry_run_with_a_lost_connection_never_ends_with_zero(lose, moment):
     assert count[0] > moment and code == 1 and "ERROR" in said, said
 
 
+def test_weeklies_settled_at_the_close_come_before_other_classes():
+    fake = flat()
+    index(fake, "SPX")
+    fake.chains = [fake.chain("SPXO", exchange="CBOE"), fake.chain("SPXW", EXPIRIES[:3], "CBOE")]
+    plan = make(fake).plan(SPX, days=(9, 60))
+    assert list(plan.expiries.values()) == ["SPXW", "SPXO"]  # only SPXO has the second date
+
+
+def test_a_followed_contract_keeps_its_class_and_its_side(tmp_path):
+    """An SPXW call recorded once stays an SPXW call, though SPX has the same date and the put never came."""
+    fake = flat(strikes=(100.0,))
+    index(fake, "SPX")
+    fake.chains = [fake.chain("SPXW", exchange="CBOE")]
+    fake.changes[(100.0, "P")] = {"bid": np.nan, "ask": np.nan}
+    run(fake, tmp_path, days=(25,), underlyings=(SPX,))
+    fake = flat(price=200.0, strikes=(100.0, 200.0))
+    fake.now = fake.start = NOON + timedelta(days=1)
+    index(fake, "SPX")
+    fake.chains = [fake.chain("SPXW", exchange="CBOE"), fake.chain("SPX", ["20270115"], "CBOE")]
+    code, said = run(fake, tmp_path, days=(24,), underlyings=(SPX,))
+    got = storage.read_chains("SPX", date(2026, 12, 22), root=tmp_path)
+    assert code == 0 and "recorded before with 2027-01-15 SPXW" in said
+    assert set(got[["trading_class", "strike", "right"]].itertuples(index=False, name=None)) == {
+        ("SPXW", 100.0, "C"), ("SPX", 200.0, "C"), ("SPX", 200.0, "P")
+    }  # fmt: skip
+
+
+@pytest.mark.parametrize("pause", [1, 30, 80])
+def test_history_has_no_age_limit(tmp_path, pause):
+    """Recorded once, then only looked at after a day, a month or almost three months."""
+    start = date(2027, 1, 5)
+    ibkr.run(make(Market(start, 100.0, SPX)), [SPX], steps={"SPX": 5}, root=tmp_path, say=lambda _: None)
+    first = contracts(storage.read_chains("SPX", root=tmp_path))
+    later = start + timedelta(days=pause)
+    ibkr.run(make(Market(later, 125.0, SPX)), [SPX], steps={"SPX": 5}, root=tmp_path, say=lambda _: None)
+    alive = {c for c in first if c[0].date() >= later}
+    assert alive and alive <= contracts(storage.read_chains("SPX", later, root=tmp_path))
+    # on the day after its last trading day a contract is over, even if it expires only on that day
+    last = min(c[0].date() for c in first)
+    assert len(storage.stored_contracts("SPX", "ibkr", last, tmp_path)) > len(alive) - 1
+    after = storage.stored_contracts("SPX", "ibkr", last + timedelta(days=1), tmp_path)
+    assert after and min(c.last_trade_date for c in after) > last + timedelta(days=1)
+
+
+def test_new_contracts_without_an_answer_count_for_the_limit():
+    """They may exist, so nobody can say that the limit holds."""
+    fake = flat()
+    fake.fails["20270115"] = TimeoutError()
+    assert run(fake, dry_run=True, max_contracts=20)[0] == 1
+    assert run(fake, dry_run=True, max_contracts=19)[0] == 2
+
+
+def test_a_capture_without_a_data_folder_does_not_start():
+    fake = FakeIB()
+    with pytest.raises(ValueError, match="no data folder"):
+        run(fake)
+    assert not fake.quoted
+
+
 def test_smart_routing_is_preferred():
     """An index has its own exchange, but its options may trade on several: then the best quote of all counts."""
     fake = flat()
@@ -857,7 +932,7 @@ def test_contracts_that_do_not_exist_are_counted_apart(tmp_path):
     # 90 is out of range by the time the price is known, 110 is planned but not listed
     assert (got["contracts_requested"] == 16).all() and (got["contracts_unlisted"] == 4).all()
     assert (got["contracts_received"] == 12).all() and len(got) == 12
-    assert code == 0 and "12 of 12 contracts" in said
+    assert code == 0 and "12 of 12 contracts" in said and "no longer listed" not in said  # they never were
     assert "12 contracts to download, 16 planned, 4 not listed" in said
 
 
