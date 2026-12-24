@@ -1,5 +1,24 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- `options.evaluate`: the default hold was 8 trading days but 14 calendar days, which charged three days of time
+  decay too many: a fairly priced call lost 4.34 dollars on average instead of 0.46. Calendar days now follow from
+  the trading days (8 become 11), as `report` already did.
+- `report`: default strikes were rounded to whole dollars, so a 3 dollar stock got only two strikes and a 0.40 dollar
+  stock crashed the program. The step is now at most 5% of the price.
+- `quantdesk report`: `--hold 0` used the last simulated day, and `--expiry` without `--iv` silently left out the
+  option section. Both are errors now, as are negative costs and a volatility of zero.
+- `report`: the Monte Carlo section now says that `touch` counts daily closes only.
+- README and roadmap: CI does not run on every push, and releases are not tagged.
+
+### Added
+- README notes on known limits of the bootstrap, the volatility cap and the rotation backtest.
+- Independent expected values or general rules (sign, scale, parity, known limits) for the formulas that had no real
+  test: indicators, volatility windows, Ljung-Box, simulation summaries, report rows, rotation comparison, data
+  loading.
+
 ## [0.2.1] - 2026-12-24
 
 Corrections after an independent audit of v0.2.0. Results from v0.2.0 that use the parts below are wrong

@@ -170,10 +170,106 @@ def test_greeks_match_differences_of_integrated_price(case, kind):
 
 
 def test_evaluate_uses_the_exit_day_and_remaining_time():
-    """Flat stock at 21 on day 8 only: entry with 87 days left, exit with 87 - 14 = 73."""
+    """Flat stock at 21 on day 8 only: entry with 87 days left, exit with 87 - 11 = 76 (8 trading days)."""
     paths = np.full((10, 20), 60.0)
     paths[:, 7] = 21.0
     res = options.evaluate(options.long_call(21), S, paths, 87, SIG, r=R, **FREE)
-    entry, exit_ = call_by_hand(S, 21, 87 / 365, R, SIG), call_by_hand(21, 21, 73 / 365, R, SIG)
+    entry, exit_ = call_by_hand(S, 21, 87 / 365, R, SIG), call_by_hand(21, 21, 76 / 365, R, SIG)
     assert res["entry_cost"] == pytest.approx(entry * 100)
     assert res["expected_pnl"] == pytest.approx((exit_ - entry) * 100)
+
+
+def test_profit_statistics_by_hand():
+    """Exit prices are chosen so that the profits are exactly these dollars, held to expiry."""
+    pnl = np.array([-120, -90, -70, -50, -30, -10, -4, -3, -2, -1, 1, 2, 3, 5, 10, 20, 40, 80, 200, 500, 900.0])
+    entry = call_by_hand(S, 20, 14 / 365, R, SIG)
+    paths = np.tile((20 + entry + pnl / 100)[:, None], (1, 8))
+    res = options.evaluate(options.long_call(20), S, paths, **AT_EXPIRY, **FREE)
+    assert res["p_profit"] == pytest.approx(11 / 21)
+    assert res["median_pnl"] == pytest.approx(1)
+    assert res["pnl_q05"] == pytest.approx(-90)  # the 5% point of 21 values is the second smallest
+    assert res["expected_pnl"] == pytest.approx(pnl.mean())
+    assert res["expected_return"] == pytest.approx(pnl.mean() / (entry * 100))
+
+
+def test_worthless_option_loses_the_entry_cost_and_no_exit_cost():
+    res = options.evaluate(options.long_call(20), S, at(1), **AT_EXPIRY, half_spread=0.05, commission=0.65)
+    entry = call_by_hand(S, 20, 14 / 365, R, SIG) * 100 + 5.65
+    assert res["expected_pnl"] == pytest.approx(-entry)
+    assert res["max_risk"] == pytest.approx(entry)
+
+
+def test_implied_volatility_change_moves_the_exit_price():
+    res = options.evaluate(options.long_call(21), S, at(22), 87, SIG, r=R, iv_change=-0.10, **FREE)
+    entry, exit_ = call_by_hand(S, 21, 87 / 365, R, SIG), call_by_hand(22, 21, 76 / 365, R, SIG - 0.10)
+    assert res["expected_pnl"] == pytest.approx((exit_ - entry) * 100)
+
+
+def test_position_greeks_count_quantity_and_contract_size():
+    """Differences of the hand-written price of a 1x2 position, times 100 shares."""
+
+    def value(s=S, t=87 / 365, v=SIG):
+        return 100 * (call_by_hand(s, 20, t, R, v) - 2 * call_by_hand(s, 24, t, R, v))
+
+    ratio = options.Strategy("1x2", [options.Leg(20), options.Leg(24, "call", -2)])
+    res = options.evaluate(ratio, S, at(22), 87, SIG, r=R)
+    h = 1e-4
+    assert res["delta"] == pytest.approx((value(s=S + h) - value(s=S - h)) / (2 * h), rel=1e-5)
+    theta = -(value(t=87 / 365 + h) - value(t=87 / 365 - h)) / (2 * h) / 365
+    assert res["theta_per_day"] == pytest.approx(theta, rel=1e-4)
+    assert res["vega_per_point"] == pytest.approx((value(v=SIG + h) - value(v=SIG - h)) / (2 * h) / 100, rel=1e-4)
+
+
+@pytest.mark.parametrize("sigma", [0.08, 1.5, 3.0])
+def test_implied_vol_far_from_the_usual_range(sigma):
+    assert options.implied_vol(call_by_hand(S, K, T, R, sigma), S, K, T, R) == pytest.approx(sigma, rel=1e-6)
+
+
+def test_fair_price_without_costs_earns_nothing():
+    """With a zero rate, an option bought and sold at its fair price has an expected profit of zero.
+
+    The stock moves for 11 calendar days, the default for 8 trading days; the time value must
+    shrink over the same period.
+    """
+    rng = np.random.default_rng(9)
+    z = rng.standard_normal(200_000)
+    z = np.concatenate([z, -z])
+    sd = SIG * math.sqrt(11 / 365)
+    paths = np.tile((S * np.exp(sd * z - sd**2 / 2))[:, None], (1, 8))
+    res = options.evaluate(options.long_call(21), S, paths, 87, SIG, r=0.0, **FREE)
+    assert res["expected_pnl"] == pytest.approx(0, abs=1.0)  # 14 calendar days would give about -4
+
+
+def test_calendar_days():
+    assert [options.calendar_days(n) for n in (1, 5, 8, 10, 21)] == [1, 7, 11, 14, 29]
+
+
+def test_hold_must_be_at_least_one_day():
+    with pytest.raises(ValueError, match="at least one trading day"):
+        options.evaluate(options.long_call(21), S, at(21), 87, SIG, hold_trading_days=0)
+
+
+def test_leg_labels_and_named_strategies():
+    assert options.Leg(20, "put", -2).label() == "Sell 2 20 put"
+    spread = options.bull_call_spread(20, 24)
+    assert [leg.label() for leg in spread.legs] == ["Buy 1 20 call", "Sell 1 24 call"]
+    assert options.long_call(21).legs == [options.Leg(21, "call", 1)]
+
+
+def test_call_minus_put_behaves_like_a_forward():
+    """c - p = S - K e^(-rT): delta 1, no gamma or vega, and theta is the interest on the strike."""
+    forward = options.Strategy("Synthetic forward", [options.Leg(K), options.Leg(K, "put", -1)])
+    assert forward.value(S, T, R, SIG) == pytest.approx(S - K * math.exp(-R * T))
+    theta = -R * K * math.exp(-R * T) / 365
+    expected = {"delta": 1, "gamma": 0, "theta": theta, "vega": 0}
+    assert forward.greeks(S, T, R, SIG) == pytest.approx(expected, abs=1e-12)
+
+
+@pytest.mark.parametrize("trading, calendar", [(1, 1), (4, 4), (5, 7), (8, 10), (10, 14)])
+def test_shortest_calendar_span_of_a_hold(trading, calendar):
+    """Five trading days always contain a weekend; one calendar day less is impossible."""
+    paths = np.full((5, 10), S)
+    kwargs = dict(days_to_expiry=30, iv=SIG, hold_trading_days=trading)
+    options.evaluate(options.long_call(21), S, paths, **kwargs, hold_calendar_days=calendar)
+    with pytest.raises(ValueError, match="do not fit"):
+        options.evaluate(options.long_call(21), S, paths, **kwargs, hold_calendar_days=calendar - 1)

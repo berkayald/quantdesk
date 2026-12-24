@@ -2,6 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from arch.unitroot import VarianceRatio
+from scipy.stats import chi2
 
 from quantdesk import indicators, stats, volatility
 
@@ -121,3 +122,29 @@ def test_event_study_mean_by_hand():
     close = pd.Series([100.0, 110.0, 90.0, 121.0, 80.0])
     res = stats.event_study(close, pd.Series([False, True, False, False, False]), 2)
     assert res["n"] == 1 and res["mean"] == pytest.approx(np.log(1.1))
+
+
+@pytest.mark.parametrize("lags", [1, 5, 10])
+def test_ljung_box_by_hand(lags):
+    """Q = n (n + 2) sum of rho_k^2 / (n - k), chi-squared with ``lags`` degrees of freedom."""
+    x = ar1(0.1, np.random.default_rng(2), n=300)
+    n, d = len(x), x - x.mean()
+    rho = [(d[k:] @ d[:-k]) / (d @ d) for k in range(1, lags + 1)]
+    q = n * (n + 2) * sum(p**2 / (n - k) for k, p in enumerate(rho, 1))
+    assert stats.ljung_box_p(pd.Series(x), lags) == pytest.approx(chi2.sf(q, lags))
+
+
+def test_event_study_hit_rate_and_direction():
+    """Three events with next-day returns +, +, -; mirrored prices must swap the two p-values."""
+    r = np.array([0, 0.03, -0.01, 0.02, 0.01, -0.02, 0.0, 0.01, -0.01, 0.005])
+    close = pd.Series(np.exp(np.cumsum(r)))
+    events = pd.Series([True, False, True, False, True, False, False, False, False, False])
+    up, down = stats.event_study(close, events, 1), stats.event_study(1 / close, events, 1)
+    assert up["hit_rate"] == pytest.approx(2 / 3) and down["hit_rate"] == pytest.approx(1 / 3)
+    assert up["mean"] == pytest.approx(0.01) and down["mean"] == pytest.approx(-0.01)
+    assert up["p_higher"] == pytest.approx(down["p_lower"]) and up["p_higher"] < up["p_lower"]
+
+
+def test_event_study_without_events():
+    res = stats.event_study(pd.Series([1.0, 2.0, 3.0]), pd.Series([False] * 3), 1)
+    assert res["n"] == 0 and np.isnan(res["mean"])

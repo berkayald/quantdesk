@@ -68,7 +68,11 @@ def garch_t(
 
 
 def summarize(paths: np.ndarray, s0: float, days: int, levels: list[float] | None = None) -> dict:
-    """Distribution at day ``days`` plus touch probabilities for price ``levels``."""
+    """Distribution at day ``days`` plus touch probabilities for price ``levels``.
+
+    A level counts as touched when a daily close reaches it. The paths have no prices within the
+    day, so the probability of trading at the level at any moment is higher.
+    """
     p = paths[:, :days]
     end = p[:, -1]
     out = {

@@ -23,6 +23,16 @@ class OptionsConfig:
     strikes: list[float] = field(default_factory=list)
 
 
+def strike_grid(s0: float) -> list[float]:
+    """Strikes from 90% to 120% of the price, on whole dollars or a finer step for cheap stocks.
+
+    The step is at most 5% of the price, so the strikes stay apart. Listed strikes may differ.
+    """
+    step = next((x for x in (1.0, 0.5, 0.1, 0.05) if x <= 0.05 * s0), 0.01)
+    grid = {round(round(s0 * k / step) * step, 2) for k in (0.9, 0.95, 1.0, 1.05, 1.1, 1.2)}
+    return sorted(k for k in grid if k > 0)
+
+
 @dataclass
 class Report:
     ticker: str
@@ -83,6 +93,9 @@ class Report:
             "## Monte Carlo (zero drift)",
             "",
             self.monte_carlo.to_markdown(floatfmt=".2f"),
+            "",
+            "`touch_X` is the share of paths with at least one daily close at or beyond X. Moves within the day",
+            "are not simulated, so the chance of trading at X at some moment is higher.",
         ]
         if self.options is not None and not self.options.empty:
             table = self.options.to_markdown(floatfmt=".2f")
@@ -100,7 +113,7 @@ def build_report(
     seed: int = 0,
 ) -> Report:
     as_of = df.index[-1].date()
-    hold_calendar_days = int(hold_trading_days * 7 / 5)
+    hold_calendar_days = options.calendar_days(hold_trading_days)
     if opt is not None:
         dte = (opt.expiry - as_of).days  # counted from the data, not from the day the report is run
         if dte < hold_calendar_days:
@@ -135,7 +148,7 @@ def build_report(
 
     opt_df = None
     if opt is not None:
-        strikes = opt.strikes or sorted({round(s0 * k, 0) for k in (0.9, 0.95, 1.0, 1.05, 1.1, 1.2)})
+        strikes = opt.strikes or strike_grid(s0)
         cands = [options.long_call(k) for k in strikes]
         cands += [options.bull_call_spread(a, b) for a in strikes for b in strikes if b > a]
         out = []

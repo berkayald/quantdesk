@@ -100,6 +100,11 @@ def long_call(k: float) -> Strategy:
     return Strategy(f"Long call {k:g}", [Leg(k, "call", 1)])
 
 
+def calendar_days(trading_days: int) -> int:
+    """Calendar days covered by a holding period in trading days (five trading days = one week)."""
+    return int(trading_days * 7 / 5)
+
+
 def evaluate(
     strategy: Strategy,
     s0: float,
@@ -108,7 +113,7 @@ def evaluate(
     iv: float,
     r: float = 0.0375,
     hold_trading_days: int = 8,
-    hold_calendar_days: int = 14,
+    hold_calendar_days: int | None = None,
     half_spread: float = 0.05,
     iv_change: float = 0.0,
     multiplier: int = 100,
@@ -116,7 +121,8 @@ def evaluate(
 ) -> dict[str, float]:
     """Profit distribution, per strategy, of buying today and selling after the hold.
 
-    ``days_to_expiry`` is in calendar days and must cover the holding period. ``iv_change`` shifts
+    ``days_to_expiry`` is in calendar days and must cover the holding period.
+    ``hold_calendar_days`` follows from ``hold_trading_days`` unless given. ``iv_change`` shifts
     implied volatility at exit (e.g. -0.05 for a 5-point drop). Negative entry cost means a credit
     received. ``half_spread`` (dollars per share) and ``commission`` (dollars per contract) are paid
     on every contract, at entry and again at exit.
@@ -124,6 +130,10 @@ def evaluate(
     ``max_risk`` is the largest loss at expiry. It is ``inf`` when more calls are sold than bought;
     ``expected_return`` is then ``nan``, because there is no finite amount at risk to divide by.
     """
+    if hold_trading_days < 1:
+        raise ValueError("the holding period must be at least one trading day")
+    if hold_calendar_days is None:
+        hold_calendar_days = calendar_days(hold_trading_days)
     # n trading days span at least n calendar days plus two for every full week
     if hold_calendar_days < hold_trading_days + 2 * (hold_trading_days // 5):
         raise ValueError(f"{hold_trading_days} trading days do not fit in {hold_calendar_days} calendar days")

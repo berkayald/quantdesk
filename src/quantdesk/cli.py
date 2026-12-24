@@ -13,6 +13,19 @@ from .report import OptionsConfig, build_report
 from .rotation import to_markdown as rotation_markdown
 
 
+def _number(kind, low, strict=False):
+    """An argparse type: a number of ``kind`` that is at least ``low`` (or above it if ``strict``)."""
+
+    def parse(text: str):
+        value = kind(text)
+        if not (value > low if strict else value >= low):
+            raise argparse.ArgumentTypeError(f"must be {'above' if strict else 'at least'} {low}, got {text}")
+        return value
+
+    parse.__name__ = kind.__name__  # used by argparse in "invalid int value"
+    return parse
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="quantdesk", description="Personal quant research desk")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -21,28 +34,34 @@ def main(argv: list[str] | None = None) -> None:
     rep.add_argument("ticker")
     rep.add_argument("--csv", help="read prices from a CSV instead of Yahoo Finance")
     rep.add_argument("--period", default="2y", help="history to download, e.g. 1y, 2y, 5y")
-    rep.add_argument("--sims", type=int, default=20000, help="Monte Carlo paths per model")
-    rep.add_argument("--expiry", help="option expiry YYYY-MM-DD (enables the option section)")
-    rep.add_argument("--iv", type=float, help="at-the-money implied volatility, e.g. 0.51")
-    rep.add_argument("--half-spread", type=float, default=0.05, help="half the bid/ask spread per option, in dollars")
-    rep.add_argument("--commission", type=float, default=0.65, help="commission per option contract, in dollars")
-    rep.add_argument("--hold", type=int, default=8, help="holding period in trading days")
+    rep.add_argument("--sims", type=_number(int, 1), default=20000, help="Monte Carlo paths per model")
+    rep.add_argument("--expiry", type=date.fromisoformat, help="option expiry YYYY-MM-DD (option section, needs --iv)")
+    rep.add_argument("--iv", type=_number(float, 0, strict=True), help="at-the-money implied volatility, e.g. 0.51")
+    rep.add_argument(
+        "--half-spread", type=_number(float, 0), default=0.05, help="half the bid/ask spread per option, in dollars"
+    )
+    rep.add_argument(
+        "--commission", type=_number(float, 0), default=0.65, help="commission per option contract, in dollars"
+    )
+    rep.add_argument("--hold", type=_number(int, 1), default=8, help="holding period in trading days")
     rep.add_argument("--out", help="write the Markdown report to this file")
 
     rot = sub.add_parser("rotation", help="rank themes by momentum and backtest the rule")
     rot.add_argument("--csv", required=True, help="closing prices: a date column, then one column per theme")
     rot.add_argument("--benchmark", default="SPY", help="column used as the benchmark, not as a theme")
     rot.add_argument("--top", type=int, default=2, help="number of themes to hold")
-    rot.add_argument("--cost-bps", type=float, default=15.0, help="cost per unit traded, in basis points")
+    rot.add_argument("--cost-bps", type=_number(float, 0), default=15.0, help="cost per unit traded, in basis points")
     rot.add_argument("--out", help="write the Markdown report to this file")
 
     a = p.parse_args(argv)
     if a.cmd == "report":
+        if (a.expiry is None) != (a.iv is None):
+            p.error("the option section needs both --expiry and --iv")
         df = load_prices(a.ticker, a.csv, a.period)
         opt = None
-        if a.expiry and a.iv:
+        if a.expiry is not None:
             opt = OptionsConfig(
-                expiry=date.fromisoformat(a.expiry), iv=a.iv, half_spread=a.half_spread, commission=a.commission
+                expiry=a.expiry, iv=a.iv, half_spread=a.half_spread, commission=a.commission
             )
         md = build_report(df, a.ticker.upper(), sims=a.sims, opt=opt, hold_trading_days=a.hold).to_markdown()
     else:

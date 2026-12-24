@@ -67,3 +67,67 @@ def test_touch_counts_paths_that_come_back():
     paths = np.array([[100, 112, 100], [100, 100, 111], [100, 88, 100], [100, 105, 100.0]])
     s = montecarlo.summarize(paths, 100.0, 3, [110.0, 90.0])
     assert s["touch_110"] == 0.5 and s["touch_90"] == 0.25
+
+
+def test_summary_by_hand():
+    """Day 2 holds the prices 90 to 110 in steps of one; day 3 must be ignored."""
+    day2 = np.arange(90.0, 111.0)
+    paths = np.column_stack([np.full(21, 100.0), day2, np.full(21, 500.0)])
+    s = montecarlo.summarize(paths, 98.0, 2, [109.0, 91.0])
+    assert [s[k] for k in ("q05", "q25", "median", "q75", "q95")] == pytest.approx([91, 95, 100, 105, 109])
+    assert s["p_up"] == pytest.approx(12 / 21)  # 99 to 110
+    assert s["touch_109"] == pytest.approx(2 / 21) and s["touch_91"] == pytest.approx(2 / 21)
+
+
+def test_touch_below_counts_paths_that_recover():
+    paths = np.array([[100, 88, 100], [100, 95, 100.0]])
+    assert montecarlo.summarize(paths, 100.0, 3, [90.0])["touch_90"] == 0.5
+
+
+@pytest.mark.parametrize("horizon", [1, 5, 40])
+def test_garch_variance_follows_the_closed_form(horizon):
+    """E[h_k] = L + (alpha + beta)^(k-1) (h_1 - L), with L = omega / (1 - alpha - beta) = 1."""
+    fit = volatility.GarchFit(omega=0.1, alpha=0.1, beta=0.8, nu=50, last_variance=4.0, last_return=0.0)
+    lr = np.diff(np.log(montecarlo.garch_t(fit, 1.0, horizon, n=100000, seed=8)), axis=1, prepend=0.0) * 100
+    assert lr[:, -1].var() == pytest.approx(1 + 0.9 ** (horizon - 1) * 3, rel=0.04)
+
+
+def test_volatility_cap_limits_later_days():
+    """An exploding fit stays at the cap of 50% a year from the second day on."""
+    fit = volatility.GarchFit(omega=100.0, alpha=0.1, beta=0.9, nu=50, last_variance=100.0, last_return=0.0)
+    lr = np.diff(np.log(montecarlo.garch_t(fit, 1.0, 6, n=50000, vol_cap=0.5, seed=9)), axis=1, prepend=0.0)
+    assert lr[:, 1:].std(axis=0) * np.sqrt(252) == pytest.approx(np.full(5, 0.5), rel=0.03)
+
+
+def test_bootstrap_draws_every_historical_day_equally():
+    """Three equally likely moves; only the mean and the martingale correction shift them."""
+    history = pd.Series([-0.02, 0.0, 0.05] * 50)
+    lr = np.log(montecarlo.block_bootstrap(history, 1.0, 1, n=60000, seed=10)[:, 0])
+    values, counts = np.unique(lr.round(10), return_counts=True)
+    assert np.diff(values) == pytest.approx([0.02, 0.05])
+    assert counts / 60000 == pytest.approx(np.full(3, 1 / 3), abs=0.01)
+
+
+@pytest.mark.parametrize("simulate", ["gbm", "bootstrap", "garch"])
+def test_prices_scale_with_the_start_and_repeat_with_the_seed(simulate, prices):
+    r = volatility.log_returns(prices["close"])
+    fit = volatility.GarchFit(omega=0.1, alpha=0.1, beta=0.8, nu=6, last_variance=1.0, last_return=0.0)
+
+    def run(s0, seed):
+        return {
+            "gbm": lambda: montecarlo.gbm(s0, 0.3, 10, n=200, seed=seed),
+            "bootstrap": lambda: montecarlo.block_bootstrap(r, s0, 10, n=200, seed=seed),
+            "garch": lambda: montecarlo.garch_t(fit, s0, 10, n=200, seed=seed),
+        }[simulate]()
+
+    assert run(50.0, 1) == pytest.approx(run(100.0, 1) / 2)
+    assert not np.allclose(run(100.0, 1), run(100.0, 2))
+
+
+def test_bootstrap_blocks_run_forward_in_time():
+    """In the repeating history 0, 1, 2 a move is followed by the next one unless a new block starts."""
+    history = pd.Series([0.0, 0.01, 0.02] * 60)
+    lr = np.diff(np.log(montecarlo.block_bootstrap(history, 1.0, 2, n=60000, seed=11)), axis=1, prepend=0.0)
+    first, second = (np.unique(day.round(8), return_inverse=True)[1] for day in lr.T)
+    follows = ((second - first) % 3 == 1).mean()
+    assert follows == pytest.approx(0.9 + 0.1 / 3, abs=0.006)  # a new block lands there one time in three
