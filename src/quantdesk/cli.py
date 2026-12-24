@@ -117,7 +117,7 @@ def main(argv: list[str] | None = None) -> int:
     cap.add_argument("--rate", type=_number(int, 1), default=ibkr.RATE, help="requests per second")
     cap.add_argument("--host", default="127.0.0.1")
     cap.add_argument("--port", type=int, default=7497, help="7497 for a paper account in TWS, 7496 for a live one")
-    cap.add_argument("--client-id", type=int, default=71)
+    cap.add_argument("--client-id", type=_number(int, 1), default=71, help="any number from 1, unique in TWS")
 
     a = p.parse_args(argv)
     if a.cmd == "capture":

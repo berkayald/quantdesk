@@ -1,7 +1,9 @@
 """Record option chains from Interactive Brokers (TWS or IB Gateway).
 
-This module reads market data and nothing else. It connects read-only, asks for no account data, and
-every call goes through ``ReadOnly``, which refuses all functions but a short list.
+This module reads market data and nothing else. Two guards see to that: ``ReadOnly`` offers our code a
+short list of functions, and ``_restrict`` blocks every message to TWS that is not on ``MESSAGES``, also
+those that ``ib_async`` would send by itself. No account data is asked for; TWS names the accounts of
+the login when a program connects, and that is ignored.
 
 Limits of the source, and how they are kept:
 
@@ -19,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import re
 import tempfile
 from collections import Counter, deque
 from collections.abc import Callable, Iterator, Sequence
@@ -55,6 +58,11 @@ ALLOWED = frozenset(
     }
 )  # fmt: skip
 
+# the only messages that may leave for TWS, apart from the start of the connection
+MESSAGES = frozenset({"cancelMktData", "reqContractDetails", "reqMarketDataType", "reqMktData", "reqSecDefOptParams"})
+_SENDING = re.compile("(calculate|cancel|exercise|place|query|replace|req|set|(un)?subscribe|update|verify)[A-Z]")
+_LOCAL = {"setConnectOptions", "setOptionalCapabilities", "updateReqId"}  # these send nothing
+
 
 class ReadOnly:
     """The part of ``ib_async.IB`` that this package may use. Anything else raises an error."""
@@ -68,11 +76,34 @@ class ReadOnly:
         return getattr(self._ib, name)
 
 
+def _restrict(client) -> None:
+    """Make every function of the client that sends a message raise an error, except ``MESSAGES``."""
+
+    def refuse(name: str) -> Callable:
+        def refused(*args, **kwargs):
+            raise PermissionError(f"quantdesk only reads market data; the message {name!r} is not allowed")
+
+        return refused
+
+    for name in dir(client):
+        if (_SENDING.match(name) or name == "requestFA") and name not in MESSAGES | _LOCAL:
+            setattr(client, name, refuse(name))
+
+
+async def _no_positions() -> list:
+    return []
+
+
 def connect(host: str = "127.0.0.1", port: int = 7497, client_id: int = 71, rate: int = RATE) -> ReadOnly:
     """Connect read-only to a running TWS or IB Gateway."""
     from ib_async import IB, StartupFetchNONE
 
+    if client_id < 1:
+        # for client 0 TWS would hand over the orders that were entered by hand
+        raise ValueError(f"the client id must be 1 or higher, got {client_id}")
     ib = IB()
+    _restrict(ib.client)
+    ib.reqPositionsAsync = _no_positions  # ib_async 2.1 asks for positions whatever fetchFields says
     ib.client.MaxRequests = rate
     ib.RequestTimeout = 60
     ib.RaiseRequestErrors = True  # tells "no such contract" from "no answer"
@@ -152,7 +183,7 @@ class Desk:
         self.ib = ib
         self.lines = lines
         self.clock = clock
-        self.lost = False
+        self.lost = False  # stays True: streams do not always come back, so a new run is needed
         self.streams = 0  # open streams of underlyings, which use lines too
         ib.errorEvent.connect(self._on_error)
         # live data where there is a subscription, otherwise delayed data; each quote says which one it is
@@ -165,6 +196,12 @@ class Desk:
     @property
     def connected(self) -> bool:
         return not self.lost and self.ib.isConnected()
+
+    def _stream(self, contract, ticks: str = ""):
+        ticker = self.ib.reqMktData(contract, ticks)
+        # ib_async 2.1 starts with 1 (live) here; only what TWS reports may count
+        ticker.marketDataType = None
+        return ticker
 
     def _wait(self, ready: Callable[[], bool]) -> bool:
         start = self.clock()
@@ -213,7 +250,7 @@ class Desk:
         if not expiries:
             raise ValueError(f"{u.symbol}: Interactive Brokers lists no options")
 
-        ticker = self.ib.reqMktData(details.contract)
+        ticker = self._stream(details.contract)
         self.streams += 1
         self._wait(lambda: _underlying_price(ticker) is not None)
         price = _underlying_price(ticker) or _price(ticker.close)
@@ -293,11 +330,9 @@ class Desk:
             while (waiting or open_quotes) and self.connected:
                 while waiting and len(open_quotes) < lines:
                     option = waiting.popleft()
-                    ticker = self.ib.reqMktData(option.contract, OPEN_INTEREST)
+                    ticker = self._stream(option.contract, OPEN_INTEREST)
                     open_quotes.append(_Quote(option, ticker, self.clock()))
                 self.ib.sleep(POLL)
-                if not self.connected:
-                    break
                 for quote in list(open_quotes):
                     quote.look(plan.ticker)
                     if quote.complete or (self.clock() - quote.asked).total_seconds() >= WAIT:
@@ -394,6 +429,7 @@ class _Quote:
             "quote_time_basis": "received",
             **values,
             "iv_basis": None if all(v is None for v in values.values()) else "model",
+            "iv_underlying_price": None if g is None else _price(g.undPrice),
             "open_interest": _size(self._open_interest),
             "volume": _size(t.volume),
             "contract_id": c.conId,
@@ -524,6 +560,7 @@ def run(
         say(f"  {plan.to_download} contracts to download, {plan.requested} planned, {plan.unlisted} not listed")
         if (unanswered := plan.to_download - len(plan.contracts)) > 0:
             say(f"  WARNING no answer about {unanswered} contracts; they will be missing")
+            failed = True
         state = is_open(plan.details, desk.clock())
         if state is not True:
             what = "is closed" if state is False else "may be closed (trading hours unknown)"

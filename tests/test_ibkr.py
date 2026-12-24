@@ -1,6 +1,7 @@
 """Recording chains from Interactive Brokers, against a scripted client: no network, no account."""
 
 import ast
+import os
 import re
 import subprocess
 import sys
@@ -11,6 +12,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from ib_async import IB, Contract, ContractDetails, Event, OptionChain, OptionComputation, RequestError, Ticker
+from ib_async.client import Client
 
 from quantdesk import cli, ibkr, options, storage
 
@@ -38,6 +40,7 @@ class FakeIB:
         self.fails = {}  # expiry -> exception for its contract lookup
         self.changes = {}  # (strike, right) -> values that replace those of the default quote
         self.at = []  # (time, action), for events in the middle of a download
+        self.later = []  # (seconds after the request, values) for every option
         self.open, self.quoted, self.most_open, self.calls = {}, [], 0, []
         self.stock = ContractDetails(
             contract=Contract(secType="STK", symbol="SPY", conId=1, exchange="SMART", currency="USD"),
@@ -65,6 +68,7 @@ class FakeIB:
         if contract.secType != "OPT":
             return [self.stock]
         expiry = contract.lastTradeDateOrContractMonth
+        assert contract.exchange == "SMART" or contract.symbol != "SPY"
         self.calls.append((expiry, contract.tradingClass))
         if expiry in self.fails:
             raise self.fails[expiry]
@@ -74,7 +78,8 @@ class FakeIB:
                 con_id = int(expiry) * 1000 + i * 2 + j + 500 * (contract.tradingClass != "SPY")
                 option = Contract(
                     secType="OPT", symbol=contract.symbol, conId=con_id, lastTradeDateOrContractMonth=expiry,
-                    strike=strike, right=right, multiplier="100", exchange=contract.exchange, currency="USD",
+                    strike=strike, right=right, multiplier=contract.multiplier,
+                    exchange=contract.exchange, currency="USD",
                     tradingClass=contract.tradingClass,
                 )  # fmt: skip
                 found.append(ContractDetails(contract=option, realExpirationDate=expiry))
@@ -84,6 +89,7 @@ class FakeIB:
         if not self.up:
             raise ConnectionError("Not connected")
         ticker = Ticker(contract=contract)
+        ticker.marketDataType = 1  # as in ib_async 2.1: "live" before TWS has said anything
         self.open[contract.conId] = (ticker, self.now, contract)
         self.most_open = max(self.most_open, len(self.open))
         if contract.secType == "OPT":
@@ -106,11 +112,14 @@ class FakeIB:
         for ticker, asked, contract in self.open.values():
             if contract.secType != "OPT":
                 values = {"marketDataType": self.stock_type, "last": self.spot(), "bid": -1.0, "ask": -1.0}
-            elif (self.now - asked).total_seconds() >= self.delay and np.isnan(ticker_value(ticker.bid)):
-                values = self.quote(contract)
             else:
-                continue
-            for name, value in {**values, "time": self.now}.items():
+                values, before = {}, self.now - timedelta(seconds=seconds)
+                for after, news in [(self.delay, self.quote(contract)), *self.later]:
+                    if (before - asked).total_seconds() < after <= (self.now - asked).total_seconds():
+                        values |= news
+            if values.get("marketDataType", 0) is None:
+                del values["marketDataType"]  # TWS says nothing, so the ticker keeps what it had
+            for name, value in ({**values, "time": self.now} if values else {}).items():
                 setattr(ticker, name, value)
 
     def quote(self, contract):
@@ -120,18 +129,31 @@ class FakeIB:
             "marketDataType": self.option_type, "bid": 1.0, "ask": 1.1, "bidSize": 5.0, "askSize": 6.0,
             "volume": 7.0, interest: 80.0, other: 0.0,
             "modelGreeks": OptionComputation(
-                0, impliedVol=0.2, delta=0.5 if contract.right == "C" else -0.5, gamma=0.01, vega=0.1, theta=-0.05
+                0, impliedVol=0.2, delta=0.5 if contract.right == "C" else -0.5, gamma=0.01, vega=0.1, theta=-0.05,
+                undPrice=99.5,
             ),
         }  # fmt: skip
         return {**values, **self.changes.get((contract.strike, contract.right), {})}
 
 
-def ticker_value(value):
-    return np.nan if value is None else value
+class CheckedDesk(ibkr.Desk):
+    """Checks for every plan and download of every test that the counts add up."""
+
+    def plan(self, *args, **kwargs):
+        plan = super().plan(*args, **kwargs)
+        assert plan.requested == plan.unlisted + plan.to_download and len(plan.distances) == plan.to_download
+        assert len(plan.contracts) <= plan.to_download
+        return plan
+
+    def capture(self, plan, root=None):
+        result = super().capture(plan, root)
+        assert result.received + sum(result.problems.values()) == plan.to_download
+        assert result.complete == (not result.problems)
+        return result
 
 
 def make(fake, **settings):
-    return ibkr.Desk(ibkr.ReadOnly(fake), clock=lambda: fake.now, **settings)
+    return CheckedDesk(ibkr.ReadOnly(fake), clock=lambda: fake.now, **settings)
 
 
 def run(fake, root=None, days=(9, 25), underlyings=(SPY,), lines=80, **settings):
@@ -173,8 +195,15 @@ def test_only_allowed_functions_are_called():
             elif owner == "ib":
                 raw.add(node.attr)
             assert owner != "self._ib" and node.attr != "_ib" or owner == "self"
+    assert ibkr.ALLOWED == {
+        "cancelMktData", "disconnect", "errorEvent", "isConnected", "reqContractDetails", "reqMarketDataType",
+        "reqMktData", "reqSecDefOptParams", "sleep",
+    }  # fmt: skip
     assert used <= ibkr.ALLOWED and used
-    assert raw == {"client", "RequestTimeout", "RaiseRequestErrors", "connect", "errorEvent", "reqMarketDataType"}
+    assert raw == {
+        "client", "RequestTimeout", "RaiseRequestErrors", "connect", "errorEvent", "reqMarketDataType",
+        "reqPositionsAsync",
+    }  # fmt: skip
     assert not ibkr.ALLOWED & order_functions()
     assert all(hasattr(IB(), name) for name in ibkr.ALLOWED)
     for file in SOURCE.rglob("*.py"):  # nobody else talks to Interactive Brokers
@@ -193,10 +222,147 @@ def test_every_other_function_is_refused():
 
 def test_connection_is_read_only_and_asks_for_no_account_data(monkeypatch):
     seen = {}
-    monkeypatch.setattr(IB, "connect", lambda self, *a, **k: seen.update(k, address=a, rate=self.client.MaxRequests))
+    monkeypatch.setattr(IB, "connect", lambda self, *a, **k: seen.update(k, address=a, ib=self))
     assert isinstance(ibkr.connect(port=7496, rate=33), ibkr.ReadOnly)
     assert seen["readonly"] is True and not seen["fetchFields"]
-    assert seen["address"] == ("127.0.0.1", 7496) and seen["rate"] == 33
+    assert seen["address"] == ("127.0.0.1", 7496) and seen["ib"].client.MaxRequests == 33
+    assert seen["ib"].RaiseRequestErrors is True  # otherwise a refused lookup would look like "no such contract"
+    assert 0 < seen["ib"].RequestTimeout <= 120
+
+
+class Wire:
+    """TWS behind the real ``ib_async``: answers the messages of its client, so that its own code runs too."""
+
+    def __init__(self, monkeypatch):
+        self.sent, self.refusal, self.types = [], None, True
+        self.now = NOON
+        self.streams = {}
+        wire = self
+
+        async def connect(client, *args, **kwargs):
+            pass
+
+        monkeypatch.setattr(Client, "connectAsync", connect)
+        monkeypatch.setattr(Client, "isReady", lambda client: True)
+        monkeypatch.setattr(Client, "isConnected", lambda client: True)
+        monkeypatch.setattr(Client, "getAccounts", lambda client: ["DU0"])
+        monkeypatch.setattr(Client, "serverVersion", lambda client: 200)
+        monkeypatch.setattr(Client, "disconnect", lambda client: None)
+        monkeypatch.setattr(Client, "getReqId", lambda client: wire.next_id())
+        for name in dir(Client):
+            if re.match("(req|place|cancel|exercise|update|replace|set|verify|query)[A-Z]", name) and name not in (
+                "updateReqId", "setConnectOptions", "setOptionalCapabilities",
+            ):  # fmt: skip
+                monkeypatch.setattr(Client, name, lambda client, *a, _n=name, **k: wire.receive(client, _n, *a))
+        self.ids = 100
+
+    def next_id(self):
+        self.ids += 1
+        return self.ids
+
+    def receive(self, client, name, *args):
+        self.sent.append(name)
+        tws = client.wrapper
+        if name == "reqContractDetails":
+            request, contract = args
+            if contract.secType == "OPT" and self.refusal:
+                tws.error(request, self.refusal, "refused", "")
+                return
+            for details in FakeIB().reqContractDetails(contract):
+                tws.contractDetails(request, details)
+            tws.contractDetailsEnd(request)
+        elif name == "reqSecDefOptParams":
+            tws.securityDefinitionOptionParameter(args[0], "SMART", 1, "SPY", "100", EXPIRIES, [95.0, 105.0])
+            tws.securityDefinitionOptionParameterEnd(args[0])
+        elif name == "reqMktData":
+            self.streams[args[0]] = args[1]
+        elif name == "cancelMktData":
+            del self.streams[args[0]]
+        else:
+            assert name == "reqMarketDataType"
+
+    def desk(self):
+        ib = ibkr.connect()
+        ib._ib.RequestTimeout = 1  # ib_async 2.1 takes code 321 for a warning and goes on waiting
+        ib._ib.sleep = lambda seconds: self.sleep(ib._ib.wrapper, seconds)
+        return CheckedDesk(ib, clock=lambda: self.now)
+
+    def sleep(self, tws, seconds):
+        """Sends delayed prices (ticks 66 to 68 and 83), with or without a word about their type."""
+        self.now += timedelta(seconds=seconds)
+        for request, contract in self.streams.items():
+            if self.types:
+                tws.marketDataType(request, 3)
+            if contract.secType == "STK":
+                tws.priceSizeTick(request, 68, 100.0, 1.0)
+                continue
+            tws.priceSizeTick(request, 66, 1.0, 5.0)
+            tws.priceSizeTick(request, 67, 1.1, 6.0)
+            tws.tickSize(request, 27 if contract.right == "C" else 28, 80.0)
+            tws.tickOptionComputation(request, 83, 0, 0.2, 0.5, 1.0, 0.0, 0.01, 0.1, -0.05, 100.0)
+        for ticker in tws.pendingTickers:
+            ticker.time = self.now
+
+    def run(self, root):
+        said = []
+        return ibkr.run(self.desk(), [SPY], days=(9, 25), root=root, say=said.append), "\n".join(said)
+
+
+def test_only_market_data_messages_reach_tws(tmp_path, monkeypatch):
+    """The whole way with the real ib_async, connection included: neither orders nor positions are touched."""
+    wire = Wire(monkeypatch)
+    code, said = wire.run(tmp_path)
+    got = storage.read_chains("SPY", root=tmp_path)
+    assert code == 0 and len(got) == 20 and (got["quote_type"] == "delayed").all(), said
+    assert (got["underlying_quote_type"] == "delayed").all() and (got["quote_delay"] == "15-20 min").all()
+    assert set(wire.sent) == {
+        "reqMarketDataType", "reqContractDetails", "reqSecDefOptParams", "reqMktData", "cancelMktData"
+    }  # fmt: skip
+
+
+def test_prices_without_a_reported_type_are_never_stored(tmp_path, monkeypatch):
+    """ib_async 2.1 calls a price live until TWS says otherwise."""
+    wire = Wire(monkeypatch)
+    wire.types = False
+    code, said = wire.run(tmp_path)
+    assert code == 1 and "quote type of the underlying unknown" in said and not list(tmp_path.rglob("*.parquet"))
+
+
+@pytest.mark.parametrize("refusal, unlisted", [(200, 8), (100, None), (321, None), (162, None)])
+def test_a_refused_lookup_is_not_an_empty_one(tmp_path, monkeypatch, refusal, unlisted):
+    """Only code 200 means that a contract does not exist."""
+    wire = Wire(monkeypatch)
+    wire.refusal = refusal
+    code, said = wire.run(tmp_path)
+    assert code == 1 and ("no answer about 8 contracts" in said) == (unlisted is None)
+    assert ("no strikes between" in said) == (unlisted is not None)
+
+
+def test_every_other_message_to_tws_is_blocked(monkeypatch):
+    """Whoever sends it, our code or ib_async itself."""
+    monkeypatch.setattr(IB, "connect", lambda self, *a, **k: None)
+    client = ibkr.connect()._ib.client
+    free = {  # the start and end of the connection, and functions that send nothing
+        "connect", "connectAsync", "connectionState", "connectionStats", "disconnect", "getAccounts", "getReqId",
+        "isConnected", "isReady", "reset", "run", "send", "sendMsg", "sendProto", "serverVersion", "setConnectOptions",
+        "setOptionalCapabilities", "startApi", "startupError", "transportState", "updateReqId",
+        "reqMarketDataType", "reqContractDetails", "reqSecDefOptParams", "reqMktData", "cancelMktData",
+    }  # fmt: skip
+    others = [n for n in dir(Client) if not n.startswith("_") and callable(getattr(Client, n)) and n not in free]
+    assert len(others) > 60 and {"placeOrder", "reqPositions", "reqAutoOpenOrders", "exerciseOptions"} <= set(others)
+    for name in others:
+        with pytest.raises(PermissionError, match=name):
+            getattr(client, name)(1)
+
+
+def test_client_zero_is_refused(monkeypatch):
+    """For client 0 ib_async asks TWS for the orders that were entered by hand."""
+    Wire(monkeypatch)
+    with pytest.raises(ValueError, match="client id"):
+        ibkr.connect(client_id=0)
+    assert ibkr.connect(client_id=1)
+    with pytest.raises(SystemExit):
+        cli.main(["capture", "SPY", "--client-id", "0"])
 
 
 # --- the plan
@@ -210,6 +376,7 @@ def test_nearest_expiries():
         return [(e - today).days for e in ibkr.nearest_expiries(listed, today, days)]
 
     assert chosen(7, 14, 30, 45, 60, 90) == [9, 11, 30, 60]  # 45 is as close to 30 as to 60: the earlier one
+    assert ibkr.nearest_expiries({today, today + timedelta(days=2)}, today, [0]) == [today]  # expires today
     assert chosen(10) == [9] and chosen(0) == [2] and chosen(1000) == [60]
     assert ibkr.nearest_expiries({today - timedelta(days=1)}, today, [7]) == []
 
@@ -259,6 +426,70 @@ def test_index_uses_all_its_classes():
     ]  # fmt: skip
 
 
+def flat(price=100.0, **settings):
+    """A stock whose price does not move."""
+    fake = FakeIB(**settings)
+    fake.spot = lambda: price
+    return fake
+
+
+def test_strikes_at_the_edge_of_the_range_belong_to_it():
+    plan = make(flat(strikes=(74.9, 75.0, 100.0, 125.0, 125.1))).plan(SPY, days=(9,), strikes=(0.75, 1.25))
+    assert {d.contract.strike for d in plan.contracts} == {75.0, 100.0, 125.0}
+    plan = make(flat(strikes=(75.0, 125.0), listed=())).plan
+    with pytest.raises(ValueError, match="no strikes"):
+        plan(SPY, days=(9,), strikes=(0.75, 1.25))
+    plan = make(flat(strikes=(75.0, 100.0, 125.0), listed=(100.0,))).plan(SPY, days=(9,), strikes=(0.75, 1.25))
+    assert (plan.requested, plan.unlisted) == (6, 4)
+
+
+def test_listed_strikes_missing_from_the_overview_are_taken_too(tmp_path):
+    fake = flat(strikes=(95.0, 100.0), listed=(95.0, 97.5))
+    assert run(fake, tmp_path, days=(9,))[0] == 0
+    got = storage.read_chains("SPY", root=tmp_path)
+    assert set(got["strike"]) == {95.0, 97.5}  # 100 is planned but not listed, 97.5 the other way round
+    assert (got["contracts_requested"] == 6).all() and (got["contracts_unlisted"] == 2).all()
+
+
+def test_smart_routing_is_preferred():
+    """An index has its own exchange, but its options may trade on several: then the best quote of all counts."""
+    fake = flat()
+    fake.stock.contract.symbol = "XSP"
+    fake.chains = [fake.chain("XSP", exchange="CBOE"), fake.chain("XSP")]
+    plan = make(fake).plan(ibkr.Underlying("XSP", "IND", "CBOE"), days=(9,))
+    assert {d.contract.exchange for d in plan.contracts} == {"SMART"} and len(fake.calls) == 1
+
+
+@pytest.mark.parametrize("symbol, classes, taken", [
+    ("BRK B", ["BRKB", "2BRKB"], ["BRKB"]),
+    ("BRK.B", ["BRKB", "2BRKB"], ["BRKB"]),
+    ("ABC", ["XYZ"], ["XYZ"]),  # none has the symbol's name: better all than none
+])  # fmt: skip
+def test_classes_of_the_underlying(symbol, classes, taken):
+    fake = flat()
+    fake.stock.contract.symbol = symbol
+    fake.chains = [fake.chain(c) for c in classes]
+    make(fake).plan(ibkr.Underlying(symbol), days=(9,))
+    assert [c for _, c in fake.calls] == taken
+
+
+def test_multiplier_is_that_of_the_contract(tmp_path):
+    fake = flat()
+    fake.chains = [OptionChain("SMART", 1, "SPY", "10", EXPIRIES, [100.0])]
+    run(fake, tmp_path)
+    assert (storage.read_chains("SPY", root=tmp_path)["multiplier"] == 10).all()
+
+
+def test_ambiguous_or_empty_requests_are_errors(tmp_path):
+    fake = flat()
+    real = fake.reqContractDetails
+    fake.reqContractDetails = lambda c: real(c) * (2 if c.secType == "STK" else 1)
+    code, said = run(fake, tmp_path)
+    assert code == 1 and "knows 2 such contracts" in said
+    code, said = run(flat(), tmp_path, strikes=(0.96, 0.99))
+    assert code == 1 and "no strikes between 96 and 99" in said
+
+
 def test_contracts_that_do_not_exist_are_counted_apart(tmp_path):
     fake = FakeIB(listed=(95.0, 100.0, 105.0))
     code, said = run(fake, tmp_path)
@@ -282,6 +513,7 @@ def test_missing_answer_makes_the_chain_incomplete(tmp_path, error):
     """The open point of the design: without an answer nobody knows whether the contracts exist."""
     fake = FakeIB()
     fake.fails["20270115"] = error
+    assert run(fake, dry_run=True)[0] == 1  # the dry run tells too
     code, said = run(fake, tmp_path)
     got = storage.read_chains("SPY", root=tmp_path)
     assert (got["contracts_requested"] == 16).all() and (got["contracts_unlisted"] == 0).all() and len(got) == 8
@@ -317,6 +549,8 @@ def test_too_many_contracts_stop_everything_before_the_start(tmp_path):
 def test_limit_itself_is_allowed(tmp_path):
     assert run(FakeIB(), tmp_path, max_contracts=16)[0] == 0
     assert run(FakeIB(), tmp_path / "b", max_contracts=15)[0] == 2
+    # contracts that do not exist cost nothing and do not count
+    assert run(FakeIB(listed=(95.0, 100.0, 105.0)), tmp_path / "c", max_contracts=12)[0] == 0
 
 
 def test_dry_run_requests_no_option_price(tmp_path):
@@ -328,6 +562,75 @@ def test_dry_run_requests_no_option_price(tmp_path):
 
 
 # --- the download
+
+
+LAST = {
+    "bid": ({"bid": 1.0}, "bid", 1.0),
+    "ask": ({"ask": 1.1}, "ask", 1.1),
+    "interest": ({"callOpenInterest": 80.0, "putOpenInterest": 80.0}, "open_interest", 80),
+    "greeks": ({"modelGreeks": OptionComputation(0, impliedVol=0.2)}, "iv", 0.2),
+    "type": ({"marketDataType": 3}, "quote_type", "delayed"),
+}
+
+
+@pytest.mark.parametrize("last", LAST)
+def test_a_contract_stays_open_until_its_last_value(tmp_path, last):
+    """Whichever value comes last, it is in the row."""
+    news, column, value = LAST[last]
+    fake = flat()
+    empty = {name: None if name in ("modelGreeks", "marketDataType") else np.nan for name in news}
+    fake.changes = {(k, r): empty for k in fake.strikes for r in "CP"}
+    fake.later = [(6.0, news)]
+    assert run(fake, tmp_path)[0] == 0
+    got = storage.read_chains("SPY", root=tmp_path)
+    assert got[column].to_list() == [value] * 20
+
+
+def test_a_changing_quote_is_stored_with_the_underlying_of_its_last_change(tmp_path):
+    """Bid and ask move at 3 s, the volatility arrives at 5 s: price, time and underlying are those of 3 s."""
+    fake = FakeIB()
+    fake.changes = {(k, r): {"modelGreeks": None} for k in fake.strikes for r in "CP"}
+    fake.later = [(3.0, {"bid": 2.0, "ask": 2.2}), (5.0, {"modelGreeks": OptionComputation(0, impliedVol=0.3)})]
+    run(fake, tmp_path)
+    got = storage.read_chains("SPY", root=tmp_path)
+    seconds = (got["quote_time"] - pd.Timestamp(NOON)).dt.total_seconds()
+    assert (got["bid"] == 2.0).all() and (got["ask"] == 2.2).all() and (got["iv"] == 0.3).all()
+    assert seconds.between(3.0, 3.5).all()
+    np.testing.assert_allclose(got["underlying_last"], 100 + seconds / 100, atol=1e-3)
+
+
+@pytest.mark.parametrize("side, other", [("bid", "ask"), ("ask", "bid")])
+def test_one_sided_quote_is_stored(tmp_path, side, other):
+    fake = flat()
+    fake.changes = {(k, r): {other: np.nan} for k in fake.strikes for r in "CP"}
+    assert run(fake, tmp_path)[0] == 0
+    got = storage.read_chains("SPY", root=tmp_path)
+    assert got[side].notna().all() and got[other].isna().all()
+
+
+def test_chain_is_dated_by_its_start(tmp_path):
+    fake = flat(delay=5.0)
+    desk = make(fake, lines=3)
+    plan = desk.plan(SPY, days=(9,))
+    start = fake.now
+    desk.capture(plan, tmp_path)
+    got = storage.read_chains("SPY", root=tmp_path)
+    assert (fake.now - start).total_seconds() > 20
+    assert (got["captured_at"] == pd.Timestamp(start.replace(microsecond=0))).all()
+
+
+def test_connection_lost_within_a_request(tmp_path):
+    fake = flat()
+    real = fake.reqMktData
+
+    def request(contract, ticks=""):
+        if len(fake.quoted) == 12:
+            fake.up = False
+        return real(contract, ticks)
+
+    fake.reqMktData = request
+    code, said = run(fake, tmp_path, lines=5)
+    assert code == 1 and re.search(r"SPY: \d+ of 20 contracts", said) and "connection lost" in said
 
 
 def test_each_row_has_the_underlying_of_its_own_moment(tmp_path):
@@ -365,6 +668,7 @@ def test_values_of_a_row(tmp_path):
         "bid": 1.0, "ask": 1.1, "bid_size": 5, "ask_size": 6, "volume": 7, "open_interest": 80, "iv": 0.2,
         "delta": 0.5, "gamma": 0.01, "theta": -0.05, "vega": 0.1, "iv_basis": "model", "multiplier": 100,
         "currency": "USD", "trading_class": "SPY", "quote_time_basis": "received", "quote_issues": "",
+        "underlying_quote_time_basis": "received", "iv_underlying_price": 99.5,
         "greek_units": "unverified", "exchange_tz": "US/Eastern", "source": "ibkr",
         "last_trade_date": pd.Timestamp("2026-12-30"), "session_date": pd.Timestamp("2026-12-21"),
     }  # fmt: skip
@@ -375,7 +679,7 @@ def test_values_of_a_row(tmp_path):
     assert empty["open_interest"] == 80  # that of the put, not of the call
     for right in "CP":
         assert got.loc[(slice(None), 105.0, right), ["iv", "delta", "theta", "iv_basis"]].isna().all().all()
-    assert (got.loc[(slice(None), 105.0, "C"), "open_interest"] == 0).all()
+    assert got.loc[(slice(None), 105.0, "C"), "open_interest"].to_list() == [0, 0]
 
 
 def test_expiry_and_last_trading_day_can_differ(tmp_path):
@@ -396,15 +700,17 @@ def test_expiry_and_last_trading_day_can_differ(tmp_path):
     assert (got["last_trade_date"] == pd.Timestamp("2026-12-30")).all()
 
 
+@pytest.mark.parametrize("stock, stock_name", [(1, "live"), (3, "delayed")])
 @pytest.mark.parametrize("number, name", [(1, "live"), (2, "frozen"), (3, "delayed"), (4, "delayed_frozen")])
-def test_quote_type_is_the_reported_one(tmp_path, number, name):
+def test_quote_type_is_the_reported_one(tmp_path, number, name, stock, stock_name):
     fake = FakeIB()
-    fake.option_type = number
+    fake.option_type, fake.stock_type = number, stock
     run(fake, tmp_path)
     got = storage.read_chains("SPY", root=tmp_path)
     assert fake.asked_type == 3  # delayed where there is no subscription
-    assert (got["quote_type"] == name).all() and (got["underlying_quote_type"] == "live").all()
+    assert (got["quote_type"] == name).all() and (got["underlying_quote_type"] == stock_name).all()
     assert (got["quote_delay"] == storage.QUOTE_DELAYS[name]).all()
+    assert (got["underlying_quote_delay"] == storage.QUOTE_DELAYS[stock_name]).all()
 
 
 @pytest.mark.parametrize("unknown", [None, 5])
@@ -440,7 +746,11 @@ def lose_server(fake):
     fake.errorEvent.emit(-1, 1100, "Connectivity between IB and TWS has been lost", None)
 
 
-@pytest.mark.parametrize("lose", [lose_socket, lose_server])
+def lose_server_for_a_while(fake):
+    fake.errorEvent.emit(-1, 2110, "Connectivity between TWS and server is broken", None)
+
+
+@pytest.mark.parametrize("lose", [lose_socket, lose_server, lose_server_for_a_while])
 def test_lost_connection_leaves_a_visibly_incomplete_chain(tmp_path, lose):
     fake = FakeIB(delay=2.0)
     fake.at = [(NOON + timedelta(seconds=9), lambda: lose(fake))]
@@ -493,6 +803,7 @@ def test_one_failing_underlying_does_not_cost_the_others(tmp_path):
     fake.reqContractDetails = lambda c: [] if c.symbol == "TYPO" else real(c)
     code, said = run(fake, tmp_path, underlyings=(ibkr.Underlying("TYPO"), SPY))
     assert code == 1 and "ERROR TYPO" in said and len(storage.read_chains("SPY", root=tmp_path)) == 16
+    assert run(fake, underlyings=(ibkr.Underlying("TYPO"), SPY), dry_run=True)[0] == 1
 
 
 def test_a_chain_that_cannot_be_stored_does_not_cost_the_others(tmp_path, monkeypatch):
@@ -616,13 +927,30 @@ def test_command_line(tmp_path, monkeypatch, capsys):
     assert not fake.up  # disconnected
     cli.main(["capture", "SPY", "--days", "5", "--strikes", "0.95", "1.05", "--max-contracts", "9", "--dry-run"])
     assert (seen["days"], seen["strikes"], seen["max_contracts"], seen["dry_run"]) == ([5], (0.95, 1.05), 9, True)
-    for wrong in (["--strikes", "1.1", "0.9"], ["--days", "-1"], ["--lines", "1"], ["--lines", "2", "QQQ"], ["SPY"]):
+    cli.main(["capture", "SPY", "--lines", "50", "--rate", "7", "--port", "4002", "--host", "tws", "--client-id", "3"])
+    assert seen["desk"].lines == 50 and seen["connect"] == ("tws", 4002, 3, 7)
+    seen.clear()
+    with ibkr.single_capture():
+        assert cli.main(["capture", "SPY"]) == 1
+    assert not seen and "another capture is still running" in capsys.readouterr().err  # not even connected
+    for wrong in (
+        ["--strikes", "1.1", "0.9"], ["--strikes", "1", "1"], ["--days", "-1"], ["--lines", "1"],
+        ["--lines", "2", "QQQ"], ["SPY"],
+    ):  # fmt: skip
         with pytest.raises(SystemExit):
             cli.main(["capture", "SPY", *wrong] if wrong[-1] != "QQQ" else ["capture", "SPY", "QQQ", "--lines", "2"])
     monkeypatch.delenv(storage.ENV_VAR)
     with pytest.raises(SystemExit):
         cli.main(["capture", "SPY"])
     assert "no data folder" in capsys.readouterr().err
+
+
+def test_exit_code_reaches_the_shell(tmp_path):
+    """A scheduled task sees only the exit code."""
+    env = {**os.environ, "TMPDIR": str(tmp_path), "TEMP": str(tmp_path), "TMP": str(tmp_path)}
+    command = [sys.executable, "-m", "quantdesk.cli", "capture", "SPY", "--dry-run", "--port", "1"]
+    done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=90)
+    assert done.returncode == 1 and "Is TWS running" in done.stderr
 
 
 def test_no_connection_gives_a_readable_error(tmp_path, monkeypatch, capsys):

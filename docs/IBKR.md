@@ -1,7 +1,8 @@
 # Recording option chains from Interactive Brokers
 
 `quantdesk capture` reads quotes from a running Trader Workstation (TWS) or IB Gateway and stores them outside this
-repository. It connects read-only, asks for no account data and contains no code that can send an order.
+repository. It connects read-only and lets only five kinds of messages through to TWS, all of them about contracts and
+market data. Every other message is blocked, orders and positions included.
 The steps below are for Windows PowerShell.
 
 ## 1. Set up TWS (once)
@@ -116,4 +117,6 @@ command ends with exit code 0 only if every chain is complete.
   and `quote_delay` says how far it was behind the market.
 - `underlying_*` is the price of the underlying when the option's bid or ask last changed. If one of the two is live and
   the other delayed, the types differ and the implied volatility must not be recalculated from the pair.
-- Implied volatility and Greeks come from Interactive Brokers' own model (`iv_basis` is `model`).
+- Implied volatility and Greeks come from Interactive Brokers' own model (`iv_basis` is `model`). They were calculated at
+  another moment than the quote; `iv_underlying_price` is the price of the underlying used for them. To calculate a
+  volatility from bid and ask, use `underlying_*` instead.

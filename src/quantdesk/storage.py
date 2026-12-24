@@ -86,6 +86,7 @@ SCHEMA = pa.schema(
         ("underlying_quote_delay", _TEXT),
         ("greek_units", _TEXT),  # "unverified" as long as nobody has checked the units the source uses
         ("contracts_unlisted", _INT),  # requested, but the source says there is no such contract
+        ("iv_underlying_price", _NUM),  # price of the underlying that the source used for iv and the Greeks
     ]
 )
 
@@ -96,7 +97,9 @@ _CHAIN_FIELDS = {
     "captured_at", "session_date", "exchange_tz", "source", "contracts_requested", "contracts_received",
     "contracts_unlisted", "underlying", "quote_issues", "quote_delay", "underlying_quote_delay", "greek_units",
 }  # fmt: skip
-_OPTIONAL = {"volume", "contract_id", "exercise_style", "settlement", "last_trade_date"}
+_OPTIONAL = {
+    "volume", "contract_id", "exercise_style", "settlement", "last_trade_date", "iv_underlying_price"
+}  # fmt: skip
 _NEVER_MISSING = ["expiry", "strike", "right", "multiplier", "trading_class", "currency", "quote_type"]
 QUOTE_TYPES = ("live", "frozen", "delayed", "delayed_frozen")
 # how far a price was behind the market when it arrived

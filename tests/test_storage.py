@@ -53,6 +53,7 @@ def chain(**changes) -> pd.DataFrame:
         "last_trade_date": [date(2027, 1, 14), date(2027, 1, 14), date(2027, 1, 15), None],
         "quote_time_basis": ["exchange", "received", "received", None],
         "underlying_quote_time_basis": ["received", "received", "exchange", "received"],
+        "iv_underlying_price": [6001.25, 6001.5, 6001.7, None],
     }
     return pd.DataFrame({**rows, **changes})
 
@@ -124,6 +125,7 @@ def test_stored_schema_is_fixed():
         "iv_basis": text, "open_interest": whole, "volume": whole, "contract_id": whole, "exercise_style": text,
         "settlement": text, "last_trade_date": day, "quote_time_basis": text, "underlying_quote_time_basis": text,
         "quote_delay": text, "underlying_quote_delay": text, "greek_units": text, "contracts_unlisted": whole,
+        "iv_underlying_price": number,
     }  # fmt: skip
 
 
@@ -422,7 +424,8 @@ def test_contract_terms_must_be_known(tmp_path, name):
         ({"exercise_style": "bermudan"}, "exercise_style"),
         ({"iv_basis": "mid"}, "iv_basis"),
         ({"trading_class": " "}, "trading_class"),
-        ({"quote_time_basis": "sent"}, "quote_time_basis"),
+        ({"quote_time_basis": "sent"}, "column 'quote_time_basis' must be one of"),
+        ({"underlying_quote_time_basis": "sent"}, "column 'underlying_quote_time_basis' must be one of"),
         ({"quote_time_basis": None}, "quote_time needs a quote_time_basis"),
         ({"underlying_quote_time_basis": None}, "underlying_quote_time needs a"),
     ],
@@ -464,7 +467,7 @@ def test_units_must_be_known_and_unchecked_ones_are_visible(tmp_path):
 
 
 def test_optional_columns_may_be_absent(tmp_path):
-    names = ["volume", "contract_id", "exercise_style", "settlement", "last_trade_date"]
+    names = ["volume", "contract_id", "exercise_style", "settlement", "last_trade_date", "iv_underlying_price"]
     write(tmp_path, chain().drop(columns=names))
     assert storage.read_chains("SPX", root=tmp_path)[names].isna().all().all()
 
@@ -674,6 +677,10 @@ def test_damaged_file_is_named(tmp_path, damage):
         with pytest.warns(UserWarning, match="skipped.*20261225T204500Z_ibkr"):
             got = read("SPX", root=tmp_path, skip_damaged=True)
         assert len(got) == 4 and (got["session_date"] == pd.Timestamp("2026-12-24")).all()
+        with pytest.warns(UserWarning):  # the selection still counts
+            assert read("SPX", root=tmp_path, skip_damaged=True, start=date(2026, 12, 25)).empty
+        with pytest.warns(UserWarning):
+            assert set(read("SPX", root=tmp_path, skip_damaged=True, quote_types=["live"])["quote_type"]) == {"live"}
     files(tmp_path)[0].write_bytes(b"")
     with pytest.raises(OSError, match="20261224.*20261225"):  # nothing left to read
         storage.read_chains("SPX", root=tmp_path, skip_damaged=True)
