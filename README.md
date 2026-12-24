@@ -109,7 +109,8 @@ ruff check .
 pytest -q
 ```
 
-Continuous integration runs both on every pull request and on every push to `main`. Contributions follow one issue, one branch, one pull
+Continuous integration runs both on every pull request and on every push to `main`. A second job runs the tests on
+Python 3.10 with the oldest allowed version of every dependency. Contributions follow one issue, one branch, one pull
 request; see [docs/LEARNING.md](docs/LEARNING.md) for the issues planned for the next releases.
 
 ## License

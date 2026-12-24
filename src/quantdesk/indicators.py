@@ -88,9 +88,11 @@ def volume_profile(df: pd.DataFrame, bin_width: float | None = None) -> pd.Serie
     tp = typical_price(df)
     if bin_width is None:
         bin_width = float(np.round((tp.max() - tp.min()) / 25, 2)) or 0.01
-    edges = np.arange(np.floor(tp.min() / bin_width) * bin_width, tp.max() + bin_width, bin_width)
-    w, e = np.histogram(tp, bins=edges, weights=df["volume"])
-    return pd.Series(w / w.sum(), index=np.round(e[:-1], 4), name="volume_share")
+    # a price on an edge opens its own bucket; the small term absorbs rounding such as 0.3 / 0.1 = 2.999...
+    bucket = np.floor(tp / bin_width + 1e-9).astype(int).to_numpy()
+    first = bucket.min()
+    w = np.bincount(bucket - first, weights=df["volume"])
+    return pd.Series(w / w.sum(), index=np.round((first + np.arange(len(w))) * bin_width, 4), name="volume_share")
 
 
 def snapshot(df: pd.DataFrame) -> dict[str, float]:

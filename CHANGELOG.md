@@ -11,10 +11,12 @@
 - `quantdesk report`: `--hold 0` used the last simulated day, and `--expiry` without `--iv` silently left out the
   option section. Both are errors now, as are negative costs and a volatility of zero
   or above 5 (`--iv 51` instead of `0.51`).
+- `indicators.volume_profile`: a highest price exactly on a bucket edge was counted in the bucket below.
 - `report`: the Monte Carlo section now says that `touch` counts daily closes only.
 - README and roadmap: CI does not run on every push, and releases are not tagged.
 
 ### Added
+- CI run on Python 3.10 with the oldest allowed version of every dependency.
 - README notes on known limits of the bootstrap, the volatility cap and the rotation backtest.
 - Independent expected values or general rules (sign, scale, parity, known limits) for the formulas that had no real
   test: indicators, volatility windows, Ljung-Box, simulation summaries, report rows, rotation comparison, data

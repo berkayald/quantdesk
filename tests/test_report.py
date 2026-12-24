@@ -1,11 +1,12 @@
 import inspect
-from datetime import timedelta
+from datetime import date, timedelta
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from quantdesk import data, montecarlo, options, stats, volatility
+from quantdesk import cli, data, montecarlo, options, stats, volatility
 from quantdesk.cli import main
 from quantdesk.report import OptionsConfig, Report, build_report, strike_grid
 
@@ -214,14 +215,54 @@ def test_documented_cost_defaults():
     assert ev["r"].default == opt.rate and ev["hold_trading_days"].default == 8
 
 
-def test_cli_defaults_equal_the_python_defaults(prices, tmp_path, capsys):
+def test_cli_uses_the_python_defaults(prices, tmp_path, monkeypatch):
+    """Every setting that the command line passes on must equal the default of ``build_report``."""
     csv = tmp_path / "p.csv"
     prices.rename_axis("date").to_csv(csv)
-    expiry = (prices.index[-1] + timedelta(days=90)).date()
-    main(["report", "test", "--csv", str(csv), "--sims", "300", "--expiry", expiry.isoformat(), "--iv", "0.5"])
-    # read the same file: some pandas versions round the last digit, which moves the GARCH fit
-    same = build_report(data.load_csv(csv), "TEST", sims=300, opt=OptionsConfig(expiry, 0.5)).to_markdown()
-    assert capsys.readouterr().out.strip() == same.strip()
+    calls = []
+
+    def record(*args, **kwargs):
+        calls.append(inspect.signature(build_report).bind(*args, **kwargs))
+        return SimpleNamespace(to_markdown=lambda: "")
+
+    monkeypatch.setattr(cli, "build_report", record)
+    main(["report", "test", "--csv", str(csv), "--expiry", "2026-06-19", "--iv", "0.5"])
+    main(["report", "test", "--csv", str(csv)])
+    with_options, without = (dict(c.arguments) for c in calls)
+    assert with_options.pop("opt") == OptionsConfig(date(2026, 6, 19), 0.5) and without.pop("opt") is None
+    defaults = {k: p.default for k, p in inspect.signature(build_report).parameters.items()}
+    for settings in (with_options, without):
+        pd.testing.assert_frame_equal(settings.pop("df"), prices, check_freq=False, check_names=False)
+        assert settings.pop("ticker") == "TEST"
+        assert settings == {k: defaults[k] for k in settings}
+
+
+def test_report_from_a_csv_has_the_same_numbers(prices, tmp_path):
+    """Some pandas versions change the last digit when reading a CSV, and the GARCH fit reacts to it.
+
+    Everything computed directly must agree closely. Alpha and beta may trade off against each other, so
+    the fit is compared through its forecasts. The smallest change in the fitted tail parameter gives the
+    GARCH simulation other random draws, so its results only agree within the simulation error.
+    """
+    csv = tmp_path / "p.csv"
+    prices.rename_axis("date").to_csv(csv)
+    opt = OptionsConfig(prices.index[-1].date() + timedelta(days=90), 0.5)
+    a = build_report(prices, "TEST", sims=20000, opt=opt)
+    b = build_report(data.load_csv(csv), "TEST", sims=20000, opt=opt)
+    assert a.as_of == b.as_of
+    assert b.indicators == pytest.approx(a.indicators, rel=1e-6)
+    assert b.volatility == pytest.approx(a.volatility, rel=1e-6)
+    for key in a.tests:
+        assert b.tests[key] == pytest.approx(a.tests[key], rel=1e-6)
+    for horizon in (1, 21):
+        assert b.garch.forecast_vol(horizon) == pytest.approx(a.garch.forecast_vol(horizon), rel=0.02)
+    prices_at = ["q05", "q25", "median", "q75", "q95"]
+    pd.testing.assert_frame_equal(a.monte_carlo[prices_at], b.monte_carlo[prices_at], rtol=0.03)
+    chances = a.monte_carlo.drop(columns=prices_at) - b.monte_carlo.drop(columns=prices_at)
+    assert chances.abs().max().max() < 5 * np.sqrt(2 * 0.25 / 20000)  # five standard errors
+    pd.testing.assert_series_equal(a.options["entry_cost"], b.options["entry_cost"].loc[a.options.index], rtol=1e-6)
+    gap = (a.options["expected_pnl"] - b.options["expected_pnl"]).abs() / a.options["max_risk"]
+    assert gap.max() < 0.02
 
 
 def test_hold_reaches_the_evaluation(prices, monkeypatch):

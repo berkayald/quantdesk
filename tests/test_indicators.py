@@ -71,6 +71,16 @@ def test_volume_profile_by_hand():
     assert profile.to_dict() == pytest.approx({9: 0.4, 12: 0.6})
 
 
+@pytest.mark.parametrize("width, first", [(1, 10), (2, 10), (0.1, 0.1), (0.05, 0.25)])
+def test_price_on_an_edge_opens_its_own_bucket(width, first):
+    """Prices exactly on the edges, the highest one included: one bucket each, labelled with the price."""
+    price = first + width * np.arange(5)
+    df = pd.DataFrame({"high": price, "low": price, "close": price, "volume": [10.0, 20.0, 30.0, 40.0, 100.0]})
+    profile = indicators.volume_profile(df, bin_width=width)
+    assert profile.index.to_numpy() == pytest.approx(price)
+    assert profile.to_list() == pytest.approx([0.05, 0.10, 0.15, 0.20, 0.50])
+
+
 def test_extremes(prices):
     """Prices that only rise or fall reach the ends of the bounded indicators."""
     n = 40
