@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.2.1] - unreleased
+
+Corrections after an independent audit of v0.2.0. Results from v0.2.0 that use the parts below are wrong
+and should be run again.
+
+### Fixed
+- `stats.variance_ratio`: **every p-value was wrong.** The z statistic lacked the factor sqrt(n), so the test
+  practically never rejected and reports suggested a random walk even for clearly predictable returns. With 500
+  returns and an autocorrelation of 0.3 it gave p = 0.77 instead of 0.00000000002. The ratio itself was right.
+- `stats.event_study`: p-values were too small when events come in clusters, because overlapping forward returns
+  were treated as independent. On random walks with a 10-day horizon it raised a false alarm in 28% of cases
+  instead of 5%. It now shifts the whole event pattern through time. The arguments `n_boot` and `seed` are gone.
+- `report`: days to expiry were counted from today instead of from the last price. An old CSV gave a different
+  result every day, and an expired option could appear as the best candidate (+961% in the audit). An expiry
+  before the end of the holding period is now an error.
+- `options.evaluate`: an option that expires during the hold was sold at a stock price from after its expiry.
+  This is now an error.
+- `options.evaluate`: the loss of short calls and ratio spreads was cut off at the wrong amount, and for a net
+  credit a loss could be shown as a profit. The risk now comes from the payoff at expiry. It is infinite when
+  more calls are sold than bought; `expected_return` is then `nan`.
+- `options.evaluate`: the bid/ask cost ignored the number of contracts (5 contracts cost as much as 1), and
+  commissions were missing altogether, so expected profits were too high.
+- `quantdesk rotation`: a CSV sorted from newest to oldest was backtested backwards in time without a warning, which
+  turned falling markets into gains. The command now sorts by date; `rotation.backtest` rejects unsorted or
+  duplicate dates.
+
+### Added
+- `--commission` for `quantdesk report`, 0.65 dollars per contract and side by default.
+- Size and power tests for the variance ratio and a false-alarm test for the event study.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added

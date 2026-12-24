@@ -1,4 +1,7 @@
 import numpy as np
+import pandas as pd
+import pytest
+from arch.unitroot import VarianceRatio
 
 from quantdesk import indicators, stats, volatility
 
@@ -30,5 +33,73 @@ def test_random_walk_not_rejected(prices):
 def test_event_study(prices):
     c = prices["close"]
     ev = np.log(c).diff() > 0.03
-    res = stats.event_study(c, ev, horizon=5, n_boot=2000)
+    res = stats.event_study(c, ev, horizon=5)
     assert res["n"] >= 1 and 0 <= res["p_lower"] <= 1
+
+
+def ar1(phi: float, rng: np.random.Generator, n: int = 500, burn: int = 100) -> np.ndarray:
+    """Returns with autocorrelation ``phi``; ``phi = 0`` makes the price a random walk."""
+    x = rng.normal(0, 0.02, n + burn)
+    for t in range(1, len(x)):
+        x[t] += phi * x[t - 1]
+    return x[burn:]
+
+
+def rejection_rate(phi: float, q: int, sims: int = 1000) -> float:
+    rng = np.random.default_rng(7)
+    return float(np.mean([stats.variance_ratio(ar1(phi, rng), q)[1] < 0.05 for _ in range(sims)]))
+
+
+@pytest.mark.parametrize("q", [2, 5, 10])
+def test_variance_ratio_size(q):
+    """A 5% test must reject a true random walk about 5% of the time (3 standard errors = 2.1%)."""
+    assert rejection_rate(0.0, q) == pytest.approx(0.05, abs=0.021)
+
+
+@pytest.mark.parametrize("q, power", [(2, 0.97), (5, 0.88)])
+def test_variance_ratio_power(q, power):
+    """AR(1) returns with coefficient 0.2 and 500 observations must be detected nearly always."""
+    assert rejection_rate(0.2, q, sims=300) > power
+
+
+@pytest.mark.parametrize("phi", [-0.2, 0.0, 0.1, 0.3])
+@pytest.mark.parametrize("q", [2, 5, 10])
+def test_variance_ratio_matches_arch_package(phi, q):
+    x = ar1(phi, np.random.default_rng(3))
+    log_price = np.concatenate([[0.0], np.cumsum(x)])
+    ref = VarianceRatio(log_price, q, trend="c", robust=True, debiased=True)
+    assert stats.variance_ratio(x, q) == pytest.approx((ref.vr, ref.pvalue), abs=1e-9)
+
+
+def false_alarms(clustered: bool, sims: int = 400, n: int = 500, horizon: int = 10) -> float:
+    """Share of random walks on which the event study is significant at 5% (two-sided)."""
+    rng = np.random.default_rng(11)
+    hits = 0
+    for _ in range(sims):
+        close = pd.Series(np.exp(np.cumsum(rng.normal(0, 0.02, n))))
+        events = pd.Series(False, close.index)
+        if clustered:
+            for start in rng.choice(n - 10, 5, replace=False):
+                events.iloc[start : start + 10] = True
+        else:
+            events.iloc[rng.choice(n, 20, replace=False)] = True
+        res = stats.event_study(close, events, horizon)
+        hits += min(res["p_lower"], res["p_higher"]) < 0.025
+    return hits / sims
+
+
+@pytest.mark.parametrize("clustered", [True, False])
+def test_event_study_false_alarm_rate(clustered):
+    """Overlapping forward returns of clustered events must not create significance."""
+    assert false_alarms(clustered) == pytest.approx(0.05, abs=0.035)
+
+
+def test_event_study_finds_a_real_effect():
+    rng = np.random.default_rng(5)
+    r = rng.normal(0, 0.01, 500)
+    days = rng.choice(np.arange(5, 490), 20, replace=False)
+    r[days + 1] += 0.02
+    events = pd.Series(False, range(500))
+    events.iloc[days] = True
+    res = stats.event_study(pd.Series(np.exp(np.cumsum(r))), events, 1)
+    assert res["n"] == 20 and res["p_higher"] < 0.01 and res["p_lower"] > 0.99

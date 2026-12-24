@@ -19,6 +19,7 @@ class OptionsConfig:
     iv: float
     rate: float = 0.0375
     half_spread: float = 0.05
+    commission: float = 0.65  # dollars per contract, each way
     strikes: list[float] = field(default_factory=list)
 
 
@@ -98,6 +99,15 @@ def build_report(
     hold_trading_days: int = 8,
     seed: int = 0,
 ) -> Report:
+    as_of = df.index[-1].date()
+    hold_calendar_days = int(hold_trading_days * 7 / 5)
+    if opt is not None:
+        dte = (opt.expiry - as_of).days  # counted from the data, not from the day the report is run
+        if dte < hold_calendar_days:
+            raise ValueError(
+                f"expiry {opt.expiry} is {dte} days after the last price ({as_of}); "
+                f"the holding period needs {hold_calendar_days}"
+            )
     close = df["close"]
     r = volatility.log_returns(close)
     s0 = float(close.iloc[-1])
@@ -125,7 +135,6 @@ def build_report(
 
     opt_df = None
     if opt is not None:
-        dte = (opt.expiry - date.today()).days
         strikes = opt.strikes or sorted({round(s0 * k, 0) for k in (0.9, 0.95, 1.0, 1.05, 1.1, 1.2)})
         cands = [options.long_call(k) for k in strikes]
         cands += [options.bull_call_spread(a, b) for a in strikes for b in strikes if b > a]
@@ -133,11 +142,11 @@ def build_report(
         for strat in cands:
             res = [
                 options.evaluate(strat, s0, p, dte, opt.iv, opt.rate, hold_trading_days,
-                                 int(hold_trading_days * 7 / 5), opt.half_spread)
+                                 hold_calendar_days, opt.half_spread, commission=opt.commission)
                 for p in paths.values()
             ]
             avg = {k: float(np.mean([x[k] for x in res])) for k in res[0]}
             out.append({"strategy": strat.name, **avg})
         opt_df = pd.DataFrame(out).set_index("strategy").sort_values("expected_return", ascending=False)
 
-    return Report(ticker, str(df.index[-1].date()), ind, vol, fit, tests, mc, opt_df)
+    return Report(ticker, str(as_of), ind, vol, fit, tests, mc, opt_df)

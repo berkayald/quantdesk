@@ -89,6 +89,8 @@ def backtest(
 ) -> RotationResult:
     if not 1 <= top_n <= prices.shape[1]:
         raise ValueError("top_n must be between 1 and the number of themes")
+    if not (prices.index.is_monotonic_increasing and prices.index.is_unique):
+        raise ValueError("prices must be sorted from oldest to newest, with one row per date")
     if prices.isna().any().any():
         raise ValueError("prices contain missing values; align the series first")
     scores = momentum_scores(prices, lookbacks)

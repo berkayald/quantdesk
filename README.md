@@ -23,7 +23,7 @@ forecasts. See the [roadmap](docs/ROADMAP.md).
 | `data` | Daily OHLCV from Yahoo Finance or any CSV | One clean data shape for everything else |
 | `indicators` | RSI, z-score, %B, stochastic, MFI, Chaikin money flow, OBV, ATR, VWAP, volume profile | Overbought/oversold, buyer vs seller pressure, where holders' cost basis sits |
 | `volatility` | Close-to-close, Parkinson, Garman-Klass, GARCH(1,1) with Student-t errors | Volatility clustering, fat tails, persistence |
-| `stats` | Ljung-Box, Lo-MacKinlay variance ratio, bootstrap event study | Is there any predictability, or is it a random walk? |
+| `stats` | Ljung-Box, Lo-MacKinlay variance ratio, event study with a circular-shift test | Is there any predictability, or is it a random walk? |
 | `montecarlo` | GBM, stationary block bootstrap, GARCH-t paths; touch probabilities | Risk and dispersion, not direction (paths are martingales by default) |
 | `options` | Black-Scholes prices and Greeks, implied volatility, strategies, hold-and-sell evaluation | Put-call parity, theta/vega trade-offs, spreads vs single calls |
 | `rotation` | Monthly theme rotation: momentum ranking, trend filter, costs, random-pick test | Does following the money beat simply holding the market? |
@@ -88,6 +88,11 @@ time. The first one is [theme-rotation](skills/theme-rotation/SKILL.md).
   model after the holding period and sold at mid minus half the spread. A flat implied volatility is
   assumed unless you change it; real quotes include skew. The default half spread is 5 cents, which is
   far too low for thinly traded options: pass `--half-spread` from a real quote.
+  Commissions default to 0.65 dollars per contract and side (Interactive Brokers' US rate for small volumes and
+  premiums from 10 cents, checked in December 2026); change them with `--commission`. The minimum of 1 dollar per
+  order and exchange and regulatory fees are not included. Days to expiry are counted from the last price in the data.
+- **Event study.** Neighbouring days share most of their forward return, so ten events in a row are not ten
+  independent observations. The p-value compares the events with the same pattern moved to every other date.
 
 ## Development
 
