@@ -5,6 +5,9 @@
 ### Added
 - `storage`: option chains in Parquet files, read with DuckDB. `write_chain`, `read_chains` and `read_daily` (one
   chain per day, the closest to a given time). New dependencies: `duckdb` and `pyarrow`.
+- `storage`: a price without its time is marked in `quote_issues`; `quote_delay` shows how old a delayed price is and
+  `quote_time_basis` what its time means; readers can keep to chosen quote types and skip damaged files; theta and vega
+  are stored in one fixed unit.
 - CI run on Windows.
 - CI run on Python 3.10 with the oldest allowed version of every dependency.
 - README notes on known limits of the bootstrap, the volatility cap and the rotation backtest.

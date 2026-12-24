@@ -79,7 +79,8 @@ from quantdesk import storage
 
 # or set QUANTDESK_DATA_DIR once and leave out root; a folder inside a git repository is refused
 storage.write_chain(quotes, underlying="SPX", captured_at=datetime.now(timezone.utc), source="ibkr",
-                    exchange_tz="America/New_York", contracts_requested=500, root="D:/market-data")
+                    exchange_tz="America/New_York", contracts_requested=500, theta_unit="calendar_day",
+                    vega_unit="point", units_verified=False, root="D:/market-data")
 storage.read_daily("SPX", at=time(15, 45), root="D:/market-data")  # the chain closest to 15:45 New York time
 ```
 
@@ -120,7 +121,10 @@ time. The first one is [theme-rotation](skills/theme-rotation/SKILL.md).
 
 - **Stored chains.** Every chain is one file that never changes. Each quote says whether it was live, frozen, delayed
   or delayed and frozen, and which option price its implied volatility comes from. Missing values stay missing. Bad
-  quotes (bid above ask, a negative price, a zero ask) are kept and named in `quote_issues`, so filter on it.
+  quotes (bid above ask, a negative price, a zero ask, a price without its time) are kept and named in
+  `quote_issues`, so filter on it. `quote_delay` says how far a price was behind the market, and
+  `quote_types=["live"]` reads live quotes only. Theta is per share and calendar day, vega per share and volatility
+  point; `greek_units` says whether the units of the source were checked.
   `session_date` is the date at the exchange when the chain was captured; a frozen quote can be older, which only
   `quote_time` shows. Compare `quote_time` with `underlying_quote_time` before using an implied volatility.
 

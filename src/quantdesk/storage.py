@@ -15,6 +15,8 @@ from __future__ import annotations
 import os
 import re
 import uuid
+import warnings
+from collections.abc import Iterable
 from datetime import date, datetime, time, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -23,6 +25,7 @@ import duckdb
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 ENV_VAR = "QUANTDESK_DATA_DIR"
@@ -66,8 +69,8 @@ SCHEMA = pa.schema(
         ("iv", _NUM),  # a fraction: 0.51 means 51%
         ("delta", _NUM),
         ("gamma", _NUM),
-        ("theta", _NUM),
-        ("vega", _NUM),
+        ("theta", _NUM),  # in currency per share and calendar day
+        ("vega", _NUM),  # in currency per share and volatility point (0.01)
         ("iv_basis", _TEXT),  # the option price behind iv and the Greeks
         ("open_interest", _INT),
         # often unknown
@@ -76,6 +79,12 @@ SCHEMA = pa.schema(
         ("exercise_style", _TEXT),
         ("settlement", _TEXT),
         ("last_trade_date", _DAY),
+        # what the times mean; see TIME_BASES and QUOTE_DELAYS
+        ("quote_time_basis", _TEXT),
+        ("underlying_quote_time_basis", _TEXT),
+        ("quote_delay", _TEXT),
+        ("underlying_quote_delay", _TEXT),
+        ("greek_units", _TEXT),  # "unverified" as long as nobody has checked the units the source uses
     ]
 )
 
@@ -84,11 +93,22 @@ KEY = ["source", "captured_at", "underlying", "expiry", "strike", "right", "trad
 # set by write_chain, not by the caller's table
 _CHAIN_FIELDS = {
     "captured_at", "session_date", "exchange_tz", "source", "contracts_requested", "contracts_received",
-    "underlying", "quote_issues",
+    "underlying", "quote_issues", "quote_delay", "underlying_quote_delay", "greek_units",
 }  # fmt: skip
 _OPTIONAL = {"volume", "contract_id", "exercise_style", "settlement", "last_trade_date"}
 _NEVER_MISSING = ["expiry", "strike", "right", "multiplier", "trading_class", "currency", "quote_type"]
 QUOTE_TYPES = ("live", "frozen", "delayed", "delayed_frozen")
+# how far a price was behind the market when it arrived
+QUOTE_DELAYS = {
+    "live": "none",
+    "frozen": "since the close",
+    "delayed": "15-20 min",
+    "delayed_frozen": "since the close",
+}
+TIME_BASES = ("exchange", "received")  # when the quote was made, or when it reached us
+# factors from the source's units to the stored ones
+THETA_UNITS = {"calendar_day": 1.0, "trading_day": 252 / 365, "year": 1 / 365}
+VEGA_UNITS = {"point": 1.0, "unit": 1 / 100}
 _ALLOWED = {
     "right": ("C", "P"),
     "quote_type": QUOTE_TYPES,
@@ -96,6 +116,8 @@ _ALLOWED = {
     "iv_basis": ("bid", "ask", "last", "model"),
     "exercise_style": ("american", "european"),
     "settlement": ("AM", "PM"),
+    "quote_time_basis": TIME_BASES,
+    "underlying_quote_time_basis": TIME_BASES,
 }
 _WINDOWS_NAMES = {"CON", "PRN", "AUX", "NUL", *(f"{p}{i}" for p in ("COM", "LPT") for i in range(10))}
 
@@ -178,13 +200,15 @@ def _column(values: pd.Series, field: pa.Field) -> pa.Array:
 
 
 def _quote_issues(q: pd.DataFrame) -> list[str]:
-    """Names of everything wrong with each quote. A missing value is not an issue."""
+    """Names of everything wrong with each quote. A missing value is not an issue, a price without its time is."""
     checks = {}
     for prefix in ("", "underlying_"):
         bid, ask = q[f"{prefix}bid"], q[f"{prefix}ask"]
         checks[f"{prefix}crossed"] = bid > ask
         checks[f"{prefix}bid_negative"] = bid < 0
         checks[f"{prefix}ask_not_positive"] = ask <= 0
+        priced = bid.notna() | ask.notna() | (q["underlying_last"].notna() if prefix else False)
+        checks[f"{prefix}time_missing"] = priced & q[f"{prefix}quote_time"].isna()
     checks["underlying_last_not_positive"] = q["underlying_last"] <= 0
     checks["iv_not_positive"] = q["iv"] <= 0
     numbers = ["bid", "ask", "underlying_bid", "underlying_ask", "underlying_last"]
@@ -194,7 +218,15 @@ def _quote_issues(q: pd.DataFrame) -> list[str]:
 
 
 def _chain_table(
-    quotes: pd.DataFrame, underlying: str, captured_at: datetime, source: str, exchange_tz: str, requested: int
+    quotes: pd.DataFrame,
+    underlying: str,
+    captured_at: datetime,
+    source: str,
+    exchange_tz: str,
+    requested: int,
+    theta_unit: str,
+    vega_unit: str,
+    units_verified: bool,
 ) -> pa.Table:
     """Check a chain and bring it into the stored form."""
     expected = {f.name for f in SCHEMA} - _CHAIN_FIELDS
@@ -210,6 +242,11 @@ def _chain_table(
         raise ValueError(f"underlying must be a symbol without blanks around it, got {underlying!r}")
     if not isinstance(source, str) or not re.fullmatch("[a-z0-9_]+", source):
         raise ValueError(f"source must consist of a-z, 0-9 and _, got {source!r}")
+    if not isinstance(requested, (int, np.integer)) or isinstance(requested, bool):
+        raise ValueError(f"contracts_requested must be a whole number, got {requested!r}")
+    for name, unit, units in (("theta_unit", theta_unit, THETA_UNITS), ("vega_unit", vega_unit, VEGA_UNITS)):
+        if unit not in units:
+            raise ValueError(f"{name} must be one of {tuple(units)}, got {unit!r}")
 
     no_value = pd.Series([None] * len(quotes))
     columns = {
@@ -230,9 +267,21 @@ def _chain_table(
         raise ValueError("a price of the underlying needs an underlying_quote_type")
     if (q[["iv", "delta", "gamma", "theta", "vega"]].notna().any(axis=1) & q["iv_basis"].isna()).any():
         raise ValueError("implied volatility and Greeks need an iv_basis")
+    for prefix in ("", "underlying_"):
+        if (q[f"{prefix}quote_time"].notna() & q[f"{prefix}quote_time_basis"].isna()).any():
+            raise ValueError(f"{prefix}quote_time needs a {prefix}quote_time_basis")
 
     n = len(q)
+    greeks = q[["theta", "vega"]].notna().any(axis=1)
+    units = "verified" if units_verified else "unverified"
     columns |= {
+        "theta": pc.multiply(columns["theta"], THETA_UNITS[theta_unit]),
+        "vega": pc.multiply(columns["vega"], VEGA_UNITS[vega_unit]),
+        "greek_units": pa.array([units if known else None for known in greeks], _TEXT),
+        "quote_delay": pa.array([QUOTE_DELAYS.get(t) for t in columns["quote_type"].to_pylist()], _TEXT),
+        "underlying_quote_delay": pa.array(
+            [QUOTE_DELAYS.get(t) for t in columns["underlying_quote_type"].to_pylist()], _TEXT
+        ),
         "captured_at": pa.array([captured_at] * n, _UTC),
         "session_date": pa.array([captured_at.astimezone(ZoneInfo(exchange_tz)).date()] * n, _DAY),
         "exchange_tz": pa.array([exchange_tz] * n, _TEXT),
@@ -267,6 +316,9 @@ def write_chain(
     source: str,
     exchange_tz: str,
     contracts_requested: int,
+    theta_unit: str,
+    vega_unit: str,
+    units_verified: bool,
     root: str | Path | None = None,
 ) -> Path:
     """Store one chain and return its file.
@@ -275,9 +327,16 @@ def write_chain(
     computed. Compare ``contracts_received`` with ``contracts_requested`` to see whether a chain is
     complete. Storing the same chain again changes nothing; storing other values under the same
     source, time and underlying is an error, and the first version stays.
+
+    ``theta_unit`` (calendar_day, trading_day or year) and ``vega_unit`` (point or unit, where a unit is
+    a volatility change of 1.00) are the units of the source; both Greeks are converted to the stored
+    ones. ``units_verified`` says whether these units were checked against an own calculation; the
+    column ``greek_units`` passes that on to the reader.
     """
     captured_at = _utc(captured_at, "captured_at")
-    table = _chain_table(quotes, underlying, captured_at, source, exchange_tz, contracts_requested)
+    table = _chain_table(
+        quotes, underlying, captured_at, source, exchange_tz, contracts_requested, theta_unit, vega_unit, units_verified
+    )
     target = _chain_path(data_dir(root), underlying, captured_at, source)
     if target.exists():
         if not _query([target]).equals(table):
@@ -336,23 +395,62 @@ def _to_frame(table: pa.Table) -> pd.DataFrame:
     return pd.DataFrame(out)
 
 
-def _read(underlying: str, start: date | None, end: date | None, root: str | Path | None) -> pa.Table:
+def _damaged(files: list[Path]) -> list[Path]:
+    bad = []
+    for file in files:
+        try:
+            _query([file])
+        except (duckdb.Error, pa.ArrowException):
+            bad.append(file)
+    return bad
+
+
+def _read(
+    underlying: str,
+    start: date | None,
+    end: date | None,
+    root: str | Path | None,
+    quote_types: Iterable[str] | None,
+    skip_damaged: bool,
+) -> pa.Table:
+    types = QUOTE_TYPES if quote_types is None else tuple(quote_types)
+    if isinstance(quote_types, str) or not types or set(types) - set(QUOTE_TYPES):
+        raise ValueError(f"quote_types must be a list with some of {QUOTE_TYPES}, got {quote_types!r}")
     folder = _folder(data_dir(root), underlying)
     files = sorted(folder.glob("*/*.parquet"))
     if not files:
         raise FileNotFoundError(f"no chains of {underlying} in {folder}")
     first, last = _day(start or date.min, "start"), _day(end or date.max, "end")
-    return _query(files, "session_date BETWEEN ? AND ?", (first, last))
+    where, values = "session_date BETWEEN ? AND ? AND list_contains(?, quote_type)", (first, last, list(types))
+    try:
+        return _query(files, where, values)
+    except duckdb.Error:
+        bad = _damaged(files)
+        if not bad:
+            raise
+        names = ", ".join(str(f) for f in bad)
+        good = [f for f in files if f not in bad]
+        if not skip_damaged or not good:
+            raise OSError(f"damaged files: {names}; move them away or read with skip_damaged=True") from None
+        warnings.warn(f"skipped damaged files: {names}", stacklevel=3)
+        return _query(good, where, values)
 
 
 def read_chains(
-    underlying: str, start: date | None = None, end: date | None = None, root: str | Path | None = None
+    underlying: str,
+    start: date | None = None,
+    end: date | None = None,
+    root: str | Path | None = None,
+    quote_types: Iterable[str] | None = None,
+    skip_damaged: bool = False,
 ) -> pd.DataFrame:
     """Every stored quote of an underlying, with session dates from ``start`` to ``end`` inclusive.
 
-    Times are in UTC. Look at ``quote_type`` before using a price: it may be delayed.
+    Times are in UTC. A price may be delayed: ``quote_delay`` says by how much, and
+    ``quote_types=["live"]`` reads only live quotes. A damaged file is an error; with
+    ``skip_damaged`` it is left out and named in a warning.
     """
-    return _to_frame(_read(underlying, start, end, root))
+    return _to_frame(_read(underlying, start, end, root, quote_types, skip_damaged))
 
 
 def read_daily(
@@ -361,16 +459,23 @@ def read_daily(
     start: date | None = None,
     end: date | None = None,
     root: str | Path | None = None,
+    quote_types: Iterable[str] | None = None,
+    skip_damaged: bool = False,
 ) -> pd.DataFrame:
     """One chain per session date: the one captured closest to ``at``, in the exchange's local time.
 
     Of two equally close chains the earlier one is taken. ``captured_at`` shows which chain was chosen
     and ``minutes_from_target`` how far it is from ``at`` (negative means earlier). There is no limit
     on that distance, so check it.
+
+    The distance is that of the capture, not of the prices: a delayed chain captured at 15:45 has a
+    distance of 0, but its prices are from about 15:30, as ``quote_delay`` shows. By default such a chain
+    can win over a live one captured a minute later. With ``quote_types=["live"]`` only live quotes
+    are considered, both for choosing the chain and in the result.
     """
     if not isinstance(at, time) or at.tzinfo is not None:
         raise ValueError("at must be a time of day without a time zone; it is the exchange's local time")
-    table = _read(underlying, start, end, root)
+    table = _read(underlying, start, end, root, quote_types, skip_damaged)
     chains = table.select(["session_date", "captured_at", "source", "exchange_tz"]).group_by(
         ["session_date", "captured_at", "source", "exchange_tz"]
     )
