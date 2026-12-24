@@ -37,6 +37,9 @@ class FakeIB:
         self.errorEvent = Event("errorEvent")
         self.up = True
         self.stock_type, self.option_type = 1, 3
+        self.stock_every = 0.0  # seconds between two prices of the underlying; 0 means at every look
+        self.stock_quote = {}  # values that replace those of the default price
+        self.rights = "CP"  # how TWS spells the two rights
         self.fails = {}  # expiry -> exception for its contract lookup
         self.changes = {}  # (strike, right) -> values that replace those of the default quote
         self.at = []  # (time, action), for events in the middle of a download
@@ -65,7 +68,10 @@ class FakeIB:
         return self.chains
 
     def reqContractDetails(self, contract):
+        stock = self.stock.contract
+        assert (contract.symbol, contract.currency) == (stock.symbol, stock.currency)
         if contract.secType != "OPT":
+            assert (contract.secType, contract.exchange) == (stock.secType, stock.exchange)
             return [self.stock]
         expiry = contract.lastTradeDateOrContractMonth
         assert contract.exchange == "SMART" or contract.symbol != "SPY"
@@ -74,12 +80,12 @@ class FakeIB:
             raise self.fails[expiry]
         found = []
         for i, strike in enumerate(sorted(self.listed)):
-            for j, right in enumerate("CP"):
+            for j, right in enumerate(self.rights):
                 con_id = int(expiry) * 1000 + i * 2 + j + 500 * (contract.tradingClass != "SPY")
                 option = Contract(
                     secType="OPT", symbol=contract.symbol, conId=con_id, lastTradeDateOrContractMonth=expiry,
                     strike=strike, right=right, multiplier=contract.multiplier,
-                    exchange=contract.exchange, currency="USD",
+                    exchange=contract.exchange, currency=contract.currency,
                     tradingClass=contract.tradingClass,
                 )  # fmt: skip
                 found.append(ContractDetails(contract=option, realExpirationDate=expiry))
@@ -111,7 +117,10 @@ class FakeIB:
             return
         for ticker, asked, contract in self.open.values():
             if contract.secType != "OPT":
+                if ticker.time and (self.now - ticker.time).total_seconds() < self.stock_every:
+                    continue
                 values = {"marketDataType": self.stock_type, "last": self.spot(), "bid": -1.0, "ask": -1.0}
+                values |= self.stock_quote
             else:
                 values, before = {}, self.now - timedelta(seconds=seconds)
                 for after, news in [(self.delay, self.quote(contract)), *self.later]:
@@ -123,17 +132,17 @@ class FakeIB:
                 setattr(ticker, name, value)
 
     def quote(self, contract):
-        interest = "callOpenInterest" if contract.right == "C" else "putOpenInterest"
-        other = "putOpenInterest" if contract.right == "C" else "callOpenInterest"
+        call = contract.right.startswith("C")
+        interest, other = ("callOpenInterest", "putOpenInterest")[:: 1 if call else -1]
         values = {
             "marketDataType": self.option_type, "bid": 1.0, "ask": 1.1, "bidSize": 5.0, "askSize": 6.0,
             "volume": 7.0, interest: 80.0, other: 0.0,
             "modelGreeks": OptionComputation(
-                0, impliedVol=0.2, delta=0.5 if contract.right == "C" else -0.5, gamma=0.01, vega=0.1, theta=-0.05,
+                0, impliedVol=0.2, delta=0.5 if call else -0.5, gamma=0.01, vega=0.1, theta=-0.05,
                 undPrice=99.5,
             ),
         }  # fmt: skip
-        return {**values, **self.changes.get((contract.strike, contract.right), {})}
+        return {**values, **self.changes.get((contract.strike, contract.right[0]), {})}
 
 
 class CheckedDesk(ibkr.Desk):
@@ -223,9 +232,10 @@ def test_every_other_function_is_refused():
 def test_connection_is_read_only_and_asks_for_no_account_data(monkeypatch):
     seen = {}
     monkeypatch.setattr(IB, "connect", lambda self, *a, **k: seen.update(k, address=a, ib=self))
-    assert isinstance(ibkr.connect(port=7496, rate=33), ibkr.ReadOnly)
+    assert isinstance(ibkr.connect("tws", 7496, 5, 33), ibkr.ReadOnly)
     assert seen["readonly"] is True and not seen["fetchFields"]
-    assert seen["address"] == ("127.0.0.1", 7496) and seen["ib"].client.MaxRequests == 33
+    assert seen["clientId"] == 5 and 0 < seen["timeout"] <= 60  # 0 would mean waiting for ever
+    assert seen["address"] == ("tws", 7496) and seen["ib"].client.MaxRequests == 33
     assert seen["ib"].RaiseRequestErrors is True  # otherwise a refused lookup would look like "no such contract"
     assert 0 < seen["ib"].RequestTimeout <= 120
 
@@ -357,12 +367,13 @@ def test_every_other_message_to_tws_is_blocked(monkeypatch):
 
 def test_client_zero_is_refused(monkeypatch):
     """For client 0 ib_async asks TWS for the orders that were entered by hand."""
-    Wire(monkeypatch)
+    wire = Wire(monkeypatch)
     with pytest.raises(ValueError, match="client id"):
         ibkr.connect(client_id=0)
     assert ibkr.connect(client_id=1)
-    with pytest.raises(SystemExit):
-        cli.main(["capture", "SPY", "--client-id", "0"])
+    with pytest.raises(SystemExit) as stopped:  # refused as a wrong argument, before anything starts
+        cli.main(["capture", "SPY", "--client-id", "0", "--dry-run"])
+    assert stopped.value.code == 2 and not wire.sent
 
 
 # --- the plan
@@ -399,7 +410,8 @@ def test_days_are_counted_from_the_date_at_the_exchange():
 
 @pytest.mark.parametrize(
     "last, bid, ask, expected",
-    [(100.0, 98.0, 99.0, 100.0), (-1.0, 98.0, 99.0, 98.5), (np.nan, 98.0, np.nan, 97.0), (0.0, -1.0, 99.0, 97.0)],
+    [(100.0, 98.0, 99.0, 100.0), (-1.0, 98.0, 99.0, 98.5), (np.nan, 98.0, np.nan, 97.0), (0.0, -1.0, 99.0, 97.0),
+     (np.nan, 0.0, 99.0, 97.0), (np.nan, 98.0, 0.0, 97.0)],
 )
 def test_price_that_strikes_are_measured_from(last, bid, ask, expected):
     """The last price, else the middle of bid and ask, else yesterday's close."""
@@ -416,9 +428,15 @@ def test_price_that_strikes_are_measured_from(last, bid, ask, expected):
     assert make(fake).plan(SPY).price == expected
 
 
+def index(fake, symbol):
+    """Turns the stock of the fake into an index."""
+    c = fake.stock.contract
+    c.symbol, c.secType, c.exchange = symbol, "IND", "CBOE"
+
+
 def test_index_uses_all_its_classes():
     fake = FakeIB(strikes=(100.0,))
-    fake.stock.contract.symbol = "SPX"
+    index(fake, "SPX")
     fake.chains = [fake.chain("SPX", ["20270115"], "CBOE"), fake.chain("SPXW", EXPIRIES, "CBOE")]
     plan = make(fake).plan(ibkr.Underlying("SPX", "IND", "CBOE"), days=(9, 25))
     assert [(d.contract.lastTradeDateOrContractMonth, d.contract.tradingClass) for d in plan.contracts[::2]] == [
@@ -454,7 +472,7 @@ def test_listed_strikes_missing_from_the_overview_are_taken_too(tmp_path):
 def test_smart_routing_is_preferred():
     """An index has its own exchange, but its options may trade on several: then the best quote of all counts."""
     fake = flat()
-    fake.stock.contract.symbol = "XSP"
+    index(fake, "XSP")
     fake.chains = [fake.chain("XSP", exchange="CBOE"), fake.chain("XSP")]
     plan = make(fake).plan(ibkr.Underlying("XSP", "IND", "CBOE"), days=(9,))
     assert {d.contract.exchange for d in plan.contracts} == {"SMART"} and len(fake.calls) == 1
@@ -498,6 +516,7 @@ def test_contracts_that_do_not_exist_are_counted_apart(tmp_path):
     assert (got["contracts_requested"] == 16).all() and (got["contracts_unlisted"] == 4).all()
     assert (got["contracts_received"] == 12).all() and len(got) == 12
     assert code == 0 and "12 of 12 contracts" in said
+    assert "12 contracts to download, 16 planned, 4 not listed" in said
 
 
 def test_no_such_contract_answer_means_not_listed(tmp_path):
@@ -544,6 +563,28 @@ def test_too_many_contracts_stop_everything_before_the_start(tmp_path):
     low, high = map(float, re.search(r"--strikes (\S+) (\S+) would fit", said).groups())
     code, said = run(FakeIB(strikes=np.arange(90.0, 111.0)), tmp_path, max_contracts=20, strikes=(low, high))
     assert code == 0 and ("20 of 20" in said or "18 of 18" in said)
+
+
+@pytest.mark.parametrize("big", [0, 1, 2])
+def test_the_limit_holds_for_every_underlying(tmp_path, big):
+    """Whichever of them is too big, nothing starts."""
+    desk = make(FakeIB())
+    real, planned = desk.plan, []
+
+    def plan(u, days, strikes):
+        planned.append(u)
+        return real(u, days, strikes if len(planned) - 1 == big else (0.99, 1.01))
+
+    desk.plan = plan
+    said = []
+    code = ibkr.run(desk, [SPY] * 3, days=(9,), strikes=(0.8, 1.2), max_contracts=4, root=tmp_path, say=said.append)
+    assert code == 2 and len(planned) == 3 and not desk.ib._ib.quoted and "Nothing was downloaded." in said
+    assert sum("more than the limit" in line for line in said) == 1
+
+
+def test_no_range_is_suggested_if_none_fits():
+    said = run(flat(strikes=(100.0,)), days=(9, 25), max_contracts=1)[1]
+    assert "4 contracts are more than the limit of 1" in said and "would fit" not in said
 
 
 def test_limit_itself_is_allowed(tmp_path):
@@ -645,6 +686,84 @@ def test_each_row_has_the_underlying_of_its_own_moment(tmp_path):
     assert got["underlying_last"].max() - got["underlying_last"].min() > 0.25
 
 
+def test_option_and_underlying_keep_their_own_times(tmp_path):
+    """The stock moves only every 7 seconds: its time is that of its last move, the option's that of the option."""
+    fake = FakeIB(delay=2.0)
+    fake.stock_every = 7.0
+    assert run(fake, tmp_path, lines=2)[0] == 0
+    got = storage.read_chains("SPY", root=tmp_path)
+    age = (got["quote_time"] - got["underlying_quote_time"]).dt.total_seconds()
+    assert age.min() >= 0 and 4 < age.max() < 7.2 and got["quote_time"].nunique() == 16
+    moved = (got["underlying_quote_time"] - pd.Timestamp(NOON)).dt.total_seconds()
+    np.testing.assert_allclose(got["underlying_last"], 100 + moved / 100, atol=1e-3)
+
+
+def test_all_prices_of_the_underlying_are_stored_as_they_are(tmp_path):
+    fake = flat()
+    fake.stock_quote = {"last": 100.25, "bid": 99.5, "ask": 101.5}
+    run(fake, tmp_path)
+    got = storage.read_chains("SPY", root=tmp_path)
+    prices = got[["underlying_bid", "underlying_ask", "underlying_last"]].drop_duplicates()
+    assert prices.to_numpy().tolist() == [[99.5, 101.5, 100.25]]
+
+
+def test_an_underlying_without_a_price_has_no_time_either(tmp_path):
+    """Strikes are then chosen from yesterday's close, which is not a quote."""
+    fake = FakeIB()
+    fake.stock_quote = {"last": np.nan, "close": 100.0}
+    run(fake, tmp_path)
+    got = storage.read_chains("SPY", root=tmp_path)
+    names = ["bid", "ask", "last", "quote_time", "quote_time_basis"]
+    assert len(got) == 20 and got[[f"underlying_{n}" for n in names]].isna().all().all()
+
+
+def stored(fake, root, **settings):
+    """The rows of one capture."""
+    symbol = fake.stock.contract.symbol
+    code, said = run(fake, root, **settings)
+    assert code == 0, said
+    return storage.read_chains(symbol, root=root)
+
+
+def test_the_spelling_of_the_answers_does_not_matter(tmp_path):
+    """TWS may write CALL for C and add a time to the last trading day."""
+    plain, wordy = flat(), flat()
+    for fake in (plain, wordy):
+        fake.changes[(100.0, "P")] = {"putOpenInterest": 33.0}
+    wordy.rights = ("CALL", "PUT")
+    real = wordy.reqContractDetails
+
+    def details(contract):
+        found = real(contract)
+        for d in found if contract.secType == "OPT" else []:
+            d.contract.lastTradeDateOrContractMonth += " 15:00 US/Central"
+        return found
+
+    wordy.reqContractDetails = details
+    pd.testing.assert_frame_equal(stored(plain, tmp_path / "a"), stored(wordy, tmp_path / "b"))
+
+
+def test_another_currency_from_the_request_to_the_row(tmp_path):
+    """The fake refuses every lookup in a currency other than that of the stock."""
+    fake = flat()
+    fake.stock.contract.symbol, fake.stock.contract.currency = "SAP", "EUR"
+    fake.chains = [fake.chain("SAP")]
+    got = stored(fake, tmp_path, underlyings=(ibkr.Underlying("SAP", currency="EUR"),))
+    assert set(got["currency"]) == {"EUR"}
+
+
+def test_every_row_belongs_to_one_requested_contract(tmp_path):
+    fake = flat()
+    plan = make(fake).plan(SPY, days=(9, 25))
+    assert fake.quoted == []
+    make(fake).capture(plan, tmp_path)
+    planned = [d.contract for d in plan.contracts]
+    assert [c.conId for c in fake.quoted] == [c.conId for c in planned]  # in the planned order
+    got = storage.read_chains("SPY", root=tmp_path)
+    rows = {r.contract_id: (f"{r.expiry:%Y%m%d}", r.strike, r.right) for r in got.itertuples()}
+    assert rows == {c.conId: (c.lastTradeDateOrContractMonth, c.strike, c.right) for c in planned}
+
+
 def test_underlying_is_that_of_the_price_not_of_the_end(tmp_path):
     """The price comes after 0.3 s, but the contract stays open for 10 s because its IV never arrives."""
     fake = FakeIB()
@@ -661,6 +780,9 @@ def test_values_of_a_row(tmp_path):
     fake.changes[(100.0, "P")] = {"bid": -1.0, "bidSize": 0.0, "volume": np.nan, "ask": 0.05}
     fake.changes[(105.0, "P")] = {"modelGreeks": OptionComputation(0, None, None, None, None, None, None, None, None)}
     fake.changes[(105.0, "C")] = {"callOpenInterest": 0.0, "modelGreeks": OptionComputation(0, impliedVol=1.7e308)}
+    fake.changes[(110.0, "C")] = {
+        "modelGreeks": OptionComputation(0, impliedVol=0.2, delta=-1.7e308, theta=-1.7e308, undPrice=-1.7e308)
+    }
     run(fake, tmp_path)
     got = storage.read_chains("SPY", root=tmp_path).set_index(["expiry", "strike", "right"]).sort_index()
     row = got.loc[(pd.Timestamp("2026-12-30"), 95.0, "C")]
@@ -680,6 +802,8 @@ def test_values_of_a_row(tmp_path):
     for right in "CP":
         assert got.loc[(slice(None), 105.0, right), ["iv", "delta", "theta", "iv_basis"]].isna().all().all()
     assert got.loc[(slice(None), 105.0, "C"), "open_interest"].to_list() == [0, 0]
+    assert got.loc[(slice(None), 110.0, "C"), ["delta", "theta", "iv_underlying_price"]].isna().all().all()
+    assert got.loc[(slice(None), 110.0, "C"), "iv"].to_list() == [0.2, 0.2]
 
 
 def test_expiry_and_last_trading_day_can_differ(tmp_path):
@@ -762,6 +886,22 @@ def test_lost_connection_leaves_a_visibly_incomplete_chain(tmp_path, lose):
     assert got["bid"].notna().all()
 
 
+@pytest.mark.parametrize("lose", [lose_socket, lose_server, lose_server_for_a_while])
+def test_nothing_goes_on_after_a_lost_connection(tmp_path, lose):
+    """No request, no waiting, and the loss is the reason that is named."""
+    fake = FakeIB()
+    desk = make(fake)
+    fake.stock_type = None  # so that the capture waits for the type of the underlying's price
+    plan = desk.plan(SPY, days=(9,))
+    fake.at = [(fake.now + timedelta(seconds=1), lambda: lose(fake))]
+    result = desk.capture(plan, tmp_path)
+    assert result.seconds < 1.5 and dict(result.problems) == {"connection lost or no answer": plan.to_download}
+    asked = len(fake.calls)
+    with pytest.raises(ConnectionError):
+        desk.plan(SPY)
+    assert len(fake.calls) == asked and not fake.quoted
+
+
 def test_quotes_still_waiting_at_a_lost_connection_are_missing(tmp_path):
     """Bid and ask are there, implied volatility is not: such a chain must not look complete."""
     fake = FakeIB()
@@ -825,6 +965,7 @@ def test_no_price_of_the_underlying_is_an_error(tmp_path):
     fake.sleep = lambda seconds: setattr(fake, "now", fake.now + timedelta(seconds=seconds))
     code, said = run(fake, tmp_path)
     assert code == 1 and "no price arrived" in said
+    assert ibkr.WAIT <= (fake.now - NOON).total_seconds() < ibkr.WAIT + 1
 
 
 # --- closed exchange, second capture, units
@@ -868,6 +1009,19 @@ def test_only_one_capture_at_a_time(tmp_path):
     assert other().stdout.strip() == "free"
 
 
+def test_all_captures_of_a_computer_share_one_lock(tmp_path):
+    """The command names no lock file, so two of its processes must agree on one."""
+    env = {**os.environ, "TMPDIR": str(tmp_path), "TEMP": str(tmp_path), "TMP": str(tmp_path)}
+    inner = "from quantdesk import ibkr\nwith ibkr.single_capture(): print('free')"
+    outer = (
+        "import subprocess, sys; from quantdesk import ibkr\n"
+        "with ibkr.single_capture(): done = subprocess.run([sys.executable, '-c', sys.argv[1]], capture_output=True)\n"
+        "print(done.returncode, b'another capture' in done.stderr)"
+    )
+    done = subprocess.run([sys.executable, "-c", outer, inner], env=env, capture_output=True, text=True, timeout=90)
+    assert done.stdout.split() == ["1", "True"], done.stderr
+
+
 def test_a_crashed_capture_leaves_no_lock(tmp_path):
     lock = tmp_path / "lock"
     code = (
@@ -879,17 +1033,17 @@ def test_a_crashed_capture_leaves_no_lock(tmp_path):
         pass
 
 
-@pytest.mark.parametrize("theta, vega", [(1, 1), (365 / 252, 1), (365, 100)])
-def test_unit_check_finds_the_units(theta, vega):
+@pytest.mark.parametrize("theta, vega, price", [(1, 1, 100), (365 / 252, 1, 100), (365, 100, 6900)])
+def test_unit_check_finds_the_units(theta, vega, price):
     """A source with another interest rate and a dividend, in three kinds of units."""
     day, rows = date(2026, 12, 21), []
     for days in (2, 3, 4, 5, 30, 60):
-        for strike in np.arange(90, 111, 1.0 if days > 14 else 0.1):
+        for strike in np.arange(90, 111, 1.0 if days > 14 else 0.1) * price / 100:
             for right, kind in (("C", "call"), ("P", "put")):
-                g = options.greeks(100, strike, days / 365, 0.02, 0.2, kind)
+                g = options.greeks(price, strike, days / 365, 0.02, 0.2, kind)
                 rows.append(
                     {"expiry": day + timedelta(days=days), "strike": strike, "right": right, "iv": 0.2, **g,
-                     "underlying_last": 100.0, "underlying_bid": None, "underlying_ask": None}
+                     "underlying_last": float(price), "underlying_bid": None, "underlying_ask": None}
                 )  # fmt: skip
     q = pd.DataFrame(rows)
     q[["theta", "vega"]] *= [theta, vega]
@@ -898,8 +1052,18 @@ def test_unit_check_finds_the_units(theta, vega):
     got = ibkr.unit_check(q, day)
     assert got["theta"] == pytest.approx(theta, rel=0.05) and got["vega"] == pytest.approx(vega, rel=0.05)
     assert ibkr.unit_check(q[q["right"] == "C"], day) is None
-    q["underlying_last"], q["underlying_bid"], q["underlying_ask"] = None, 99.9, 100.1
+    q["underlying_last"], q["underlying_bid"], q["underlying_ask"] = None, price * 0.999, price * 1.001
     assert ibkr.unit_check(q, day)["vega"] == pytest.approx(vega, rel=0.05)
+
+    # one wild value on each side changes nothing, and fewer than three options on a side are no evidence
+    used = q[q["delta"].abs().between(0.4, 0.6) & (q["expiry"] == day + timedelta(days=30))]
+    wild = used.copy()
+    wild.loc[wild.groupby("right").head(1).index, ["theta", "vega"]] *= 1000
+    calm, shaken = ibkr.unit_check(used, day), ibkr.unit_check(wild, day)
+    assert shaken == pytest.approx(calm, rel=0.05)
+    for few in ("C", "P"):
+        less = pd.concat([used[used["right"] != few], used[used["right"] == few].head(2)])
+        assert ibkr.unit_check(less, day) is None
 
 
 # --- the command
