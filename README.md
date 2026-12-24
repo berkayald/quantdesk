@@ -1,5 +1,7 @@
 # quantdesk
 
+[![CI](https://github.com/berkayald/quantdesk/actions/workflows/ci.yml/badge.svg)](https://github.com/berkayald/quantdesk/actions/workflows/ci.yml)
+
 A personal quant research desk in Python. One command turns daily prices into a research report:
 technical and order-flow indicators, volatility estimators, a GARCH(1,1)-t model, tests for
 predictability, Monte Carlo price paths and a scan of option strategies held for a few days.
