@@ -466,6 +466,12 @@ def test_units_must_be_known_and_unchecked_ones_are_visible(tmp_path):
     assert storage.read_chains("SPX", root=tmp_path)["greek_units"].to_list()[:3] == ["unverified"] * 3
 
 
+@pytest.mark.parametrize("absent, marked", [(["theta"], True), (["vega"], True), (["theta", "vega"], False)])
+def test_units_are_marked_wherever_a_greek_with_a_unit_is(tmp_path, absent, marked):
+    write(tmp_path, chain(**{name: [None] * 4 for name in absent}))
+    assert storage.read_chains("SPX", root=tmp_path)["greek_units"].notna().to_list() == [marked] * 3 + [False]
+
+
 def test_optional_columns_may_be_absent(tmp_path):
     names = ["volume", "contract_id", "exercise_style", "settlement", "last_trade_date", "iv_underlying_price"]
     write(tmp_path, chain().drop(columns=names))
@@ -662,6 +668,17 @@ def test_daily_choice_can_ignore_delayed_chains(tmp_path):
     assert (both["minutes_from_target"] == 0).all() and (both["quote_delay"] == "15-20 min").all()
     live = storage.read_daily("SPX", time(15, 45), root=tmp_path, quote_types=["live"])
     assert len(live) == 4 and (live["minutes_from_target"] == 1).all() and (live["quote_type"] == "live").all()
+
+
+@pytest.mark.parametrize("bad", [0, 2, 4])
+def test_every_good_file_survives_a_damaged_one(tmp_path, bad):
+    paths = [write(tmp_path, captured_at=WHEN + timedelta(days=d)) for d in range(5)]
+    whole = storage.read_chains("SPX", root=tmp_path)
+    lost = whole["captured_at"].unique()[bad]
+    paths[bad].write_bytes(b"")
+    with pytest.warns(UserWarning, match="skipped"):
+        got = storage.read_chains("SPX", root=tmp_path, skip_damaged=True)
+    pd.testing.assert_frame_equal(got, whole[whole["captured_at"] != lost].reset_index(drop=True))
 
 
 @pytest.mark.parametrize("damage", ["half", "middle", "empty"])

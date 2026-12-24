@@ -19,6 +19,7 @@ import warnings
 from collections.abc import Iterable
 from datetime import date, datetime, time, timezone
 from pathlib import Path
+from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 import duckdb
@@ -453,6 +454,31 @@ def _read(
             raise OSError(f"damaged files: {names}; move them away or read with skip_damaged=True") from None
         warnings.warn(f"skipped damaged files: {names}", stacklevel=3)
         return _query(good, where, values)
+
+
+class StoredContract(NamedTuple):
+    last_trade_date: date
+    trading_class: str
+    multiplier: int
+    strike: float
+    right: str
+
+
+def stored_contracts(
+    underlying: str, source: str, traded_on: date, root: str | Path | None = None
+) -> list[StoredContract]:
+    """Every contract of a source that was ever stored and whose last trading day is ``traded_on`` or later.
+
+    An empty list if nothing is stored yet. A damaged file is left out and named in a warning; its
+    contracts are still found if they are in another file.
+    """
+    try:
+        table = _read(underlying, None, None, root, None, skip_damaged=True)
+    except FileNotFoundError:
+        return []
+    wanted = pc.and_(pc.equal(table["source"], source), pc.greater_equal(table["last_trade_date"], traded_on))
+    contracts = table.filter(wanted).group_by(list(StoredContract._fields)).aggregate([])
+    return sorted(StoredContract(**row) for row in contracts.select(list(StoredContract._fields)).to_pylist())
 
 
 def read_chains(
