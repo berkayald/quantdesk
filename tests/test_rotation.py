@@ -59,3 +59,20 @@ def test_cli_rotation(themes, tmp_path, capsys):
     main(["rotation", "--csv", str(csv), "--top", "1"])
     out = capsys.readouterr().out
     assert "Ranking today" in out and "Benchmark (SPY)" in out
+
+
+def test_unsorted_or_duplicate_dates_rejected(themes):
+    with pytest.raises(ValueError, match="sorted"):
+        rotation.backtest(themes.iloc[::-1])
+    with pytest.raises(ValueError, match="sorted"):
+        rotation.backtest(themes.iloc[[0, *range(len(themes))]])
+
+
+def test_cli_rotation_accepts_newest_first(themes, tmp_path, capsys):
+    data = themes.assign(SPY=themes.mean(axis=1)).rename_axis("date")
+    outputs = []
+    for name, frame in (("old_first", data), ("new_first", data.iloc[::-1])):
+        frame.to_csv(tmp_path / f"{name}.csv")
+        main(["rotation", "--csv", str(tmp_path / f"{name}.csv"), "--top", "1"])
+        outputs.append(capsys.readouterr().out)
+    assert outputs[0] == outputs[1]

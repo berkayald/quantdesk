@@ -30,30 +30,34 @@ def variance_ratio(returns: pd.Series, q: int) -> tuple[float, float]:
     theta = sum(
         (2 * (q - j) / q) ** 2 * (e[j:] * e[:-j]).sum() / e.sum() ** 2 * n for j in range(1, q)
     )
-    z = (vr - 1) / np.sqrt(theta)
+    z = np.sqrt(n) * (vr - 1) / np.sqrt(theta)  # theta is the variance of sqrt(n) * (VR - 1)
     return float(vr), float(2 * (1 - norm.cdf(abs(z))))
 
 
-def event_study(
-    close: pd.Series, events: pd.Series, horizon: int, n_boot: int = 20000, seed: int = 0
-) -> dict[str, float]:
-    """Average forward log return after event days versus random days.
+def event_study(close: pd.Series, events: pd.Series, horizon: int) -> dict[str, float]:
+    """Average forward log return after event days versus the same event pattern at other times.
 
-    ``events`` is a boolean Series on the same index. The p-values compare the event mean
-    with the means of ``n_boot`` random samples of the same size (bootstrap).
+    ``events`` is a boolean Series on the same index. Forward returns of neighbouring days share
+    most of their days, so clustered events carry less information than their number suggests.
+    The p-values therefore come from a circular-shift test: the whole event pattern is moved to
+    every other starting day, which keeps both the clusters and the overlap. They are one-sided,
+    and the smallest possible value is 1 / (number of days with a forward return).
     """
     fwd = np.log(close.shift(-horizon) / close)
-    ev = fwd[events.reindex(fwd.index, fill_value=False)].dropna()
-    allf = fwd.dropna().to_numpy()
+    valid = fwd.notna()
+    allf = fwd[valid].to_numpy()
+    is_event = events.reindex(fwd.index, fill_value=False)[valid].to_numpy(dtype=bool)
+    ev = allf[is_event]
     if len(ev) == 0:
         return {"n": 0, "mean": np.nan, "hit_rate": np.nan, "p_lower": np.nan, "p_higher": np.nan}
-    rng = np.random.default_rng(seed)
-    boot = rng.choice(allf, size=(n_boot, len(ev))).mean(axis=1)
+    days = np.flatnonzero(is_event)
+    shifted = np.array([allf[(days + s) % len(allf)].mean() for s in range(len(allf))])
     m = float(ev.mean())
+    tol = 1e-12  # shifts that pick the same days must count as ties despite rounding
     return {
         "n": int(len(ev)),
         "mean": m,
         "hit_rate": float((ev > 0).mean()),
-        "p_lower": float((boot <= m).mean()),
-        "p_higher": float((boot >= m).mean()),
+        "p_lower": float((shifted <= m + tol).mean()),
+        "p_higher": float((shifted >= m - tol).mean()),
     }

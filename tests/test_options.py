@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 import pytest
 
@@ -40,3 +42,73 @@ def test_evaluate_caps_loss_at_cost():
     res = options.evaluate(options.bull_call_spread(20, 24), S, paths, 87, SIG)
     assert res["pnl_q05"] >= -res["max_risk"] - 1e-9
     assert res["p_profit"] == 0.0
+
+
+def call_by_hand(s, k, t, r, sigma):
+    """Black-Scholes call written with ``math.erf`` only, independent of the package."""
+    d1 = (math.log(s / k) + (r + sigma**2 / 2) * t) / (sigma * math.sqrt(t))
+    d2 = d1 - sigma * math.sqrt(t)
+    return s * (1 + math.erf(d1 / 2**0.5)) / 2 - k * math.exp(-r * t) * (1 + math.erf(d2 / 2**0.5)) / 2
+
+
+# 14 calendar days to expiry and a 14-day hold: the exit value is the plain payoff
+AT_EXPIRY = dict(days_to_expiry=14, iv=SIG, r=R, hold_trading_days=8, hold_calendar_days=14)
+FREE = dict(half_spread=0.0, commission=0.0)
+
+
+def at(price):
+    return np.full((10, 8), float(price))
+
+
+def test_short_call_loses_when_the_stock_rises():
+    naked = options.Strategy("Short call", [options.Leg(21, "call", -1)])
+    res = options.evaluate(naked, S, at(40), **AT_EXPIRY, **FREE)
+    credit = call_by_hand(S, 21, 14 / 365, R, SIG)
+    assert res["expected_pnl"] == pytest.approx((credit - 19) * 100)
+    assert res["p_profit"] == 0.0
+    assert res["max_risk"] == math.inf and math.isnan(res["expected_return"])
+
+
+def test_ratio_spread_has_unlimited_risk():
+    ratio = options.Strategy("1x2", [options.Leg(20), options.Leg(24, "call", -2)])
+    res = options.evaluate(ratio, S, at(40), **AT_EXPIRY, **FREE)
+    debit = call_by_hand(S, 20, 14 / 365, R, SIG) - 2 * call_by_hand(S, 24, 14 / 365, R, SIG)
+    assert res["max_risk"] == math.inf
+    assert res["expected_pnl"] == pytest.approx((20 - 2 * 16 - debit) * 100)
+
+
+def test_credit_spread_risk_is_width_minus_credit():
+    bear = options.Strategy("Bear call", [options.Leg(20, "call", -1), options.Leg(24)])
+    res = options.evaluate(bear, S, at(40), **AT_EXPIRY, **FREE)
+    credit = call_by_hand(S, 20, 14 / 365, R, SIG) - call_by_hand(S, 24, 14 / 365, R, SIG)
+    assert res["max_risk"] == pytest.approx((4 - credit) * 100)
+    assert res["expected_pnl"] == pytest.approx(-res["max_risk"])
+
+
+def test_short_put_risk_is_strike_minus_credit():
+    short_put = options.Strategy("Short put", [options.Leg(20, "put", -1)])
+    res = options.evaluate(short_put, S, at(1e-9), **AT_EXPIRY, **FREE)
+    credit = call_by_hand(S, 20, 14 / 365, R, SIG) - S + 20 * math.exp(-R * 14 / 365)
+    assert res["max_risk"] == pytest.approx((20 - credit) * 100)
+    assert res["expected_pnl"] == pytest.approx(-res["max_risk"])
+
+
+@pytest.mark.parametrize(
+    "legs, contracts",
+    [([(21, 1)], 1), ([(21, 5)], 5), ([(20, 1), (24, -1)], 2), ([(20, 1), (24, -2)], 3)],
+)
+def test_costs_are_paid_per_contract_both_ways(legs, contracts):
+    strat = options.Strategy("x", [options.Leg(k, "call", q) for k, q in legs])
+    free = options.evaluate(strat, S, at(23), 87, SIG, **FREE)
+    paid = options.evaluate(strat, S, at(23), 87, SIG, half_spread=0.05, commission=0.65)
+    assert paid["entry_cost"] - free["entry_cost"] == pytest.approx(contracts * 5.65)
+    assert free["expected_pnl"] - paid["expected_pnl"] == pytest.approx(contracts * 2 * 5.65)
+
+
+def test_hold_past_expiry_is_rejected():
+    """The option would be sold at a stock price from after its expiry."""
+    ramp = np.tile(np.r_[21.0, 21.0, 21.0, np.full(5, 40.0)], (5, 1))
+    with pytest.raises(ValueError, match="expires in 3 days"):
+        options.evaluate(options.long_call(21), 21.0, ramp, 3, SIG, hold_calendar_days=11)
+    with pytest.raises(ValueError, match="do not fit"):
+        options.evaluate(options.long_call(21), 21.0, ramp, 3, SIG, hold_calendar_days=3)

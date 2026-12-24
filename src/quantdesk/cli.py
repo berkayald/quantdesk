@@ -25,6 +25,7 @@ def main(argv: list[str] | None = None) -> None:
     rep.add_argument("--expiry", help="option expiry YYYY-MM-DD (enables the option section)")
     rep.add_argument("--iv", type=float, help="at-the-money implied volatility, e.g. 0.51")
     rep.add_argument("--half-spread", type=float, default=0.05, help="half the bid/ask spread per option, in dollars")
+    rep.add_argument("--commission", type=float, default=0.65, help="commission per option contract, in dollars")
     rep.add_argument("--hold", type=int, default=8, help="holding period in trading days")
     rep.add_argument("--out", help="write the Markdown report to this file")
 
@@ -40,10 +41,12 @@ def main(argv: list[str] | None = None) -> None:
         df = load_prices(a.ticker, a.csv, a.period)
         opt = None
         if a.expiry and a.iv:
-            opt = OptionsConfig(expiry=date.fromisoformat(a.expiry), iv=a.iv, half_spread=a.half_spread)
+            opt = OptionsConfig(
+                expiry=date.fromisoformat(a.expiry), iv=a.iv, half_spread=a.half_spread, commission=a.commission
+            )
         md = build_report(df, a.ticker.upper(), sims=a.sims, opt=opt, hold_trading_days=a.hold).to_markdown()
     else:
-        prices = pd.read_csv(a.csv, index_col=0, parse_dates=True)
+        prices = pd.read_csv(a.csv, index_col=0, parse_dates=True).sort_index()  # many files are newest first
         if a.benchmark not in prices:
             p.error(f"benchmark column {a.benchmark!r} is not in {a.csv}")
         md = rotation_markdown(prices.drop(columns=a.benchmark), prices[a.benchmark], a.top, a.cost_bps)
