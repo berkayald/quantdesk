@@ -554,12 +554,12 @@ def test_a_missing_month_is_named_in_every_season(start):
     fake.now = fake.start = datetime(2027, start, 1, 17, 0, tzinfo=timezone.utc)
     months = [(2027 + m // 12, m % 12 + 1) for m in range(start - 1, start + 4)]
     fridays = [f"{third_friday(*m):%Y%m%d}" for m in months]
-    for missing in (None, 1, 2, 3):
-        listed = [f for i, f in enumerate(fridays) if i != missing]
+    for missing in ((), (1,), (2,), (3,), (1, 2), (1, 2, 3)):
+        listed = [f for i, f in enumerate(fridays) if i not in missing]
         fake.chains = [fake.chain("SPY", listed)]
         said = run(fake, days=None, dry_run=True)[1]
         assert all(f"{f[:4]}-{f[4:6]}-{f[6:]}" in said for f in listed[:4])
-        assert ("month in between" in said) == (missing is not None)
+        assert ("month in between" in said) == bool(missing)
         # chosen by days, far apart is what was asked for
         assert "month in between" not in run(fake, days=(1, 130), dry_run=True)[1]
 
@@ -1407,12 +1407,124 @@ def test_a_chain_that_cannot_be_stored_does_not_cost_the_others(tmp_path, monkey
     assert code == 1 and "nothing stored: disk full" in said and len(storage.read_chains("SPY", root=tmp_path)) == 16
 
 
-def test_no_price_of_the_underlying_is_an_error(tmp_path):
-    fake = FakeIB()
-    fake.sleep = lambda seconds: setattr(fake, "now", fake.now + timedelta(seconds=seconds))
+class SilentIB(FakeIB):
+    """Leaves the first ``silent`` requests for the underlying's price without an answer, as TWS did."""
+
+    def __init__(self, silent, **settings):
+        super().__init__(**settings)
+        self.silent, self.asked_at = silent, []
+
+    def reqMktData(self, contract, ticks=""):
+        ticker = super().reqMktData(contract, ticks)
+        if contract.secType != "OPT":
+            assert len(self.open) == 1  # the stream before was given back
+            self.asked_at.append(self.now)
+            self.stock_type, self.stock_quote = 1, {}
+            if len(self.asked_at) <= self.silent:
+                self.stock_type, self.stock_quote = None, {"last": np.nan}
+        return ticker
+
+
+@pytest.mark.parametrize("silent", range(ibkr.PRICE_TRIES + 2))
+def test_a_request_without_a_price_is_repeated_a_few_times(tmp_path, silent):
+    fake = SilentIB(silent)
     code, said = run(fake, tmp_path)
-    assert code == 1 and "no price arrived" in said
-    assert ibkr.WAIT <= (fake.now - NOON).total_seconds() < ibkr.WAIT + 1
+    waits = np.diff([t.timestamp() for t in fake.asked_at])
+    assert np.allclose(waits, ibkr.PRICE_WAIT, atol=0.2)  # the full time before each new request
+    if silent < ibkr.PRICE_TRIES:
+        assert code == 0 and len(storage.read_chains("SPY", root=tmp_path)) > 0
+        assert len(fake.asked_at) == silent + 1 and (f"needed {silent + 1} requests" in said) == (silent > 0)
+    else:
+        assert code == 1 and "ERROR SPY: not planned: no price arrived in 3 requests of 20 s" in said
+        assert len(fake.asked_at) == ibkr.PRICE_TRIES and not fake.open and not fake.quoted
+        assert (fake.now - NOON).total_seconds() == pytest.approx(ibkr.PRICE_TRIES * ibkr.PRICE_WAIT, abs=1)
+
+
+def test_a_slow_price_needs_no_second_request(tmp_path):
+    fake = SilentIB(0)
+    real = fake.reqMktData
+
+    def slow(contract, ticks=""):
+        ticker = real(contract, ticks)
+        if contract.secType != "OPT":
+            fake.stock_quote = {"last": np.nan}
+            fake.at = [(fake.now + timedelta(seconds=ibkr.PRICE_WAIT - 1), fake.stock_quote.clear)]
+        return ticker
+
+    fake.reqMktData = slow
+    assert run(fake, tmp_path)[0] == 0 and len(fake.asked_at) == 1
+
+
+def test_yesterdays_close_is_the_last_resort():
+    """It says nothing about today, so a new request comes first."""
+    fake = SilentIB(1)
+    real = fake.reqMktData
+    fake.reqMktData = lambda *a: setattr(ticker := real(*a), "close", 50.0) or ticker
+    plan = make(fake).plan(SPY, days=(9,), strikes=(0.9, 1.1))
+    assert plan.tries == 2 and plan.price == pytest.approx(100, abs=1)
+
+
+def test_a_missing_price_is_explained_by_what_tws_said():
+    fake = SilentIB(9)
+    text = "Market data farm connection has become inactive"
+    fake.at = [
+        (NOON + timedelta(seconds=5), lambda: fake.errorEvent.emit(-1, 2104, "all fine", None)),
+        (NOON + timedelta(seconds=6), lambda: fake.errorEvent.emit(-1, 2108, text, None)),
+        (NOON + timedelta(seconds=30), lambda: fake.errorEvent.emit(4, 354, "Not subscribed, U1234567", None)),
+        (NOON + timedelta(seconds=50), lambda: fake.errorEvent.emit(5, 354, "Not subscribed, U1234567", None)),
+    ]
+    said = run(fake, dry_run=True)[1]
+    assert f"TWS said: 2108 {text}; 354 Not subscribed, <account>\n" in said  # each once, no account number
+    assert "TWS said: nothing" in run(SilentIB(9), dry_run=True)[1]
+    # what was said about one underlying is not blamed for the next
+    fake = SilentIB(9)
+    fake.at = [(NOON + timedelta(seconds=5), lambda: fake.errorEvent.emit(-1, 2108, text, None))]
+    said = run(fake, dry_run=True, underlyings=(SPY, SPY))[1]
+    assert said.count("TWS said: 2108") == 1 and said.count("TWS said: nothing") == 1
+
+
+@pytest.mark.parametrize("second", [3, 30, 55])
+def test_waiting_for_a_price_ends_with_the_connection(second):
+    fake = SilentIB(9)
+    fake.at = [(NOON + timedelta(seconds=second), lambda: lose_socket(fake))]
+    code, said = run(fake, dry_run=True)
+    assert code == 1 and "connection lost while waiting" in said
+    assert (fake.now - NOON).total_seconds() < second + 0.5 and len(fake.asked_at) == second // 20 + 1
+
+
+def test_a_silent_underlying_does_not_cost_the_others(tmp_path):
+    """Its lines are free again for the options of the next one."""
+    fake = SilentIB(ibkr.PRICE_TRIES)
+    code, said = run(fake, tmp_path, underlyings=(SPY, SPY), lines=5)
+    assert code == 1 and said.count("no price arrived") == 1
+    assert len(storage.read_chains("SPY", root=tmp_path)) == 16 and fake.most_open == 5
+
+
+def test_a_new_request_works_with_the_real_library(tmp_path, monkeypatch):
+    wire = Wire(monkeypatch)
+    real, stocks = wire.receive, []
+
+    def receive(client, name, *args):
+        real(client, name, *args)
+        if name == "reqMktData" and args[1].secType == "STK":
+            stocks.append(args[0])
+            if len(stocks) == 1:
+                wire.streams[args[0]] = Contract(secType="NONE")  # nothing will come for it
+
+    wire.receive = receive
+    quiet = wire.sleep
+
+    def sleep(tws, seconds):
+        held = {k: wire.streams.pop(k) for k in [k for k, c in wire.streams.items() if c.secType == "NONE"]}
+        quiet(tws, seconds)
+        wire.streams.update(held)
+
+    wire.sleep = sleep
+    code, said = wire.run(tmp_path)
+    assert code == 0 and "needed 2 requests" in said and len(stocks) == 2
+    got = storage.read_chains("SPY", root=tmp_path)
+    assert len(got) == 20 and (got["quote_type"] == "delayed").all()
+    assert not [c for c in wire.streams.values() if c.secType != "STK"]
 
 
 # --- closed exchange, second capture, units

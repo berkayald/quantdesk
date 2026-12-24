@@ -125,6 +125,8 @@ Limits: [market data lines](https://www.interactivebrokers.com/docs/market-data/
 | `not listed` | planned, but Interactive Brokers says there is no such contract; these are not missing |
 | `quote type unknown` | nobody can say whether the price was live, so it was not stored |
 | `no quote arrived` | no answer for bid or ask within 10 seconds |
+| `the price needed 2 requests` | TWS left the first request for the price of the underlying unanswered; nothing is wrong |
+| `no price arrived in 3 requests` | the underlying is left out; the message ends with what TWS said about it. Run the command again |
 | `the exchange is closed` | prices can be old or missing |
 | `skipped because of a limit` | contracts left out by `--max-contracts` or `--max-total` |
 | `recorded before are no longer listed` | the terms of an option can change after a split or merger; look the contract up in TWS; exit code 1 until it would have expired |

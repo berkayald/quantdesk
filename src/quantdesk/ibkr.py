@@ -52,8 +52,11 @@ RATE = 40
 QUOTE_TYPES = {1: "live", 2: "frozen", 3: "delayed", 4: "delayed_frozen"}
 OPEN_INTEREST = "101"  # generic tick; everything else needed comes by default
 WAIT = 10.0  # seconds a contract gets to deliver everything
+PRICE_WAIT = 20.0  # seconds to wait for the price of an underlying, longer because everything depends on it
+PRICE_TRIES = 3  # its stream is requested this many times; the first request can stay without an answer
 POLL = 0.1  # seconds between two looks at the open quotes
 CONNECTION_LOST = {1100, 2110}  # TWS lost Interactive Brokers, although we still have TWS
+ALL_WELL = {2104, 2106, 2158}  # "data farm connection is OK"
 NO_SUCH_CONTRACT = 200
 # Set to True only after a real run has confirmed the units with ``unit_check``.
 UNITS_VERIFIED = False
@@ -165,6 +168,7 @@ class Plan:
     price: float
     expiries: dict[date, str]  # last trading day -> trading class
     step: float | None
+    tries: int = 1  # requests until the price of the underlying arrived
     requested: int = 0
     unlisted: int = 0  # planned, but Interactive Brokers says there is no such contract
     recorded: list = field(default_factory=list)  # contract details of options that were recorded before
@@ -217,13 +221,17 @@ class Desk:
         self.clock = clock
         self.lost = False  # stays True: streams do not always come back, so a new run is needed
         self.streams = 0  # open streams of underlyings, which use lines too
+        self.messages: list[str] = []  # what TWS has said, to explain a missing price
         ib.errorEvent.connect(self._on_error)
         # live data where there is a subscription, otherwise delayed data; each quote says which one it is
         ib.reqMarketDataType(3)
 
-    def _on_error(self, _request, code, *_):
+    def _on_error(self, _request, code, text="", *_):
         if code in CONNECTION_LOST:
             self.lost = True
+        if code not in ALL_WELL:
+            # the output may be shared, so nothing that looks like an account number gets into it
+            self.messages.append(f"{code} " + re.sub(r"\b[A-Z]{1,3}\d{5,}\b", "<account>", str(text)))
 
     @property
     def connected(self) -> bool:
@@ -235,13 +243,39 @@ class Desk:
         ticker.marketDataType = None
         return ticker
 
-    def _wait(self, ready: Callable[[], bool]) -> bool:
+    def _wait(self, ready: Callable[[], bool], seconds: float = WAIT) -> bool:
         start = self.clock()
         while not ready():
-            if not self.connected or (self.clock() - start).total_seconds() >= WAIT:
+            if not self.connected or (self.clock() - start).total_seconds() >= seconds:
                 return False
             self.ib.sleep(POLL)
         return True
+
+    def _open_underlying(self, contract) -> tuple[object, float, int]:
+        """Open the price stream of an underlying: its ticker, its price and the number of requests needed.
+
+        TWS can leave a request without any price although the next one is answered, so the stream is
+        requested again a few times. Yesterday's close is used only if nothing else came until the end.
+        """
+        said = len(self.messages)
+        for attempt in range(1, PRICE_TRIES + 1):
+            ticker = self._stream(contract)
+            arrived = self._wait(lambda t=ticker: _underlying_price(t) is not None, PRICE_WAIT)
+            if arrived or attempt == PRICE_TRIES or not self.connected:
+                break
+            self.ib.cancelMktData(contract)
+        price = _underlying_price(ticker) or _price(ticker.close)
+        if price is not None:
+            self.streams += 1
+            return ticker, price, attempt
+        if not self.connected:
+            raise ConnectionError("connection lost while waiting for the price")
+        self.ib.cancelMktData(contract)
+        heard = "; ".join(dict.fromkeys(self.messages[said:])) or "nothing"
+        raise ValueError(
+            f"no price arrived in {PRICE_TRIES} requests of {PRICE_WAIT:g} s, so no strikes can be chosen. "
+            f"TWS said: {heard}"
+        )
 
     def _contract_details(self, contract) -> list:
         """What Interactive Brokers lists for a contract; an empty list means there is none."""
@@ -293,14 +327,8 @@ class Desk:
             what = "options" if days is not None else "standard monthly expiries; choose others with --days"
             raise ValueError(f"{u.symbol}: Interactive Brokers lists no {what}")
 
-        ticker = self._stream(details.contract)
-        self.streams += 1
-        self._wait(lambda: _underlying_price(ticker) is not None)
-        price = _underlying_price(ticker) or _price(ticker.close)
-        if price is None:
-            raise ValueError(f"{u.symbol}: no price arrived, so no strikes can be chosen")
-
-        plan = Plan(u, details, ticker, price, expiries, step)
+        ticker, price, tries = self._open_underlying(details.contract)
+        plan = Plan(u, details, ticker, price, expiries, step, tries)
         low, high = strikes[0] * price, strikes[1] * price
 
         def fits(strike: float) -> bool:
@@ -684,6 +712,8 @@ def run(
         today = desk.clock().astimezone(ZoneInfo(plan.details.timeZoneId)).date()
         dates = ", ".join(f"{e} ({(e - today).days}d) {name}" for e, name in plan.expiries.items())
         say(f"{u.symbol}: price {plan.price:g}, last trading days and classes: {dates or 'none'}")
+        if plan.tries > 1:
+            say(f"  NOTE the price needed {plan.tries} requests")
         if days is None and len(plan.expiries) < MONTHS:
             say(f"  NOTE only {len(plan.expiries)} standard monthly expiries are listed")
         months = [12 * e.year + e.month for e in plan.expiries]
