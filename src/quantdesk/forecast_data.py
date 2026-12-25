@@ -1,4 +1,4 @@
-"""Daily series for the forecast test: downloaded once into the data folder, then always read from there."""
+"""Daily series: downloaded once into the data folder, then always read from there."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ SOURCES = {
     "check": ("SPX_stooq.csv", "https://stooq.com/q/d/l/?s=^spx&i=d", ("close",)),
 }
 OPTIONAL = ("check",)
+Sources = dict[str, tuple[str, str, tuple[str, ...]]]
 
 
 def parse(text: str, columns: tuple[str, ...], today: date | None = None) -> pd.DataFrame:
@@ -67,6 +68,14 @@ def _download(source: str) -> str:
 def load(
     root: Path, refresh: bool = False, download=_download, now: datetime | None = None
 ) -> tuple[dict[str, pd.DataFrame], dict[str, str]]:
+    """The series of the forecast test, and one line about each file. See ``load_series``."""
+    return load_series(root / "forecast", SOURCES, OPTIONAL, refresh, download, now)
+
+
+def load_series(
+    folder: Path, sources: Sources, optional: tuple[str, ...] = (), refresh: bool = False, download=_download,
+    now: datetime | None = None,
+) -> tuple[dict[str, pd.DataFrame], dict[str, str]]:
     """The series, and one line about each file. A series that is optional and unavailable is left out.
 
     Files that exist are used as they are, so a second run gives the same result; ``refresh`` replaces them.
@@ -74,10 +83,9 @@ def load(
     were over at the time of the download are saved: a half-finished day in the file would look complete to
     every later run.
     """
-    folder = root / "forecast"
     today = (now or datetime.now(timezone.utc)).astimezone(ZoneInfo("America/New_York")).date()
     series, notes = {}, {}
-    for name, (file, source, columns) in SOURCES.items():
+    for name, (file, source, columns) in sources.items():
         path = folder / file
         try:
             if refresh or not path.exists():
@@ -86,7 +94,7 @@ def load(
                 path.write_text(finished.to_csv(lineterminator="\n"), encoding="utf-8", newline="\n")
             df = parse(path.read_text(encoding="utf-8-sig"), columns, today)
         except Exception as exc:  # any library or network error
-            if name in OPTIONAL:
+            if name in optional:
                 notes[name] = f"{file}: not available"
                 continue
             raise ValueError(f"{file} ({source}): {exc or type(exc).__name__}") from exc
