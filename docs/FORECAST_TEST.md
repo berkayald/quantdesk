@@ -150,6 +150,9 @@ so. The three extra coefficients cost accuracy, which is the point: the question
 practice, not whether its coefficients differ from zero. The simulated QLIKE of the adjusted VIX is lower than the 0.328
 of the pre-test. Real volatility is harder to forecast than the invented one, so the real test may be weaker than this.
 
+Added after the first result: with the standard error of the real run, an improvement of about 8% would be found with a
+probability of 80%.
+
 ## Second question: does the gap predict CNDR?
 
 CNDR sells S&P 500 options with a delta of about 0.20 every month and buys those of about 0.05: an iron condor, whose
@@ -163,7 +166,8 @@ loss is limited.
   is weak evidence. To repeat it: `python -m quantdesk.forecast_sim --part cndr`.
 - **Out of sample:** is a forecast with the signal better than the past mean? The first forecast comes after 1,260 days.
 - **Own rows:** the pre-test period and the time before it, 2008, 2020, and before and after the launch of the index on
-  2015-08-03. Its earlier history was calculated afterwards.
+  2015-08-03. Its earlier history was calculated afterwards. Added after the first result: the pre-test row with
+  p = 0.036 is not a finding. It is one of several rows, it decides nothing, and the whole period shows no link.
 - **Roll to roll:** the same question once a month, from one third Friday to the next, with the signal of the day before.
 
 ## What this cannot show
