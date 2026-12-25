@@ -68,6 +68,29 @@ python -c "from quantdesk import storage; q = storage.read_chains('SPY'); print(
 - `bid` and `ask` should match TWS. A delayed price is 15 to 20 minutes old.
 - An empty cell means that nothing came. It is not a zero.
 
+The capture itself says how much of the answer can be used:
+
+```
+SPY: 48 of 48 answered; 48 with bid and ask; 48 with IV and Greeks; 0 min 9 s
+```
+
+- **answered:** TWS said something about the bid or the ask. "There is none" is an answer too, so this number alone does
+  not mean that there are prices. With the exchange closed all 48 can answer without a single price.
+- **with bid and ask:** both are above zero.
+- **with IV and Greeks:** the implied volatility and all four Greeks have arrived.
+
+Two things give a `WARNING`, and exit code 1 if the prices are from the hours in which the exchange is open:
+
+- **Fewer than 80% of the contracts near the money have both bid and ask.** Only strikes within 5% of the price of today
+  and with 7 days or more left are judged. Far from the money and in the last days a missing bid is normal, because
+  nobody pays for an option that will expire worthless. That includes contracts recorded before which the market has
+  left behind. Near the money market makers quote nearly everything, so far below 100% something is wrong; 80%
+  leaves room for a few gaps. The 80%, 5% and 7 days are judgement, not measured; the first captures with the exchange
+  open will show whether they fit. Outside the open hours, or if those are unknown, there is only a `NOTE`.
+- **No contract has IV and Greeks.** This warning also comes while the exchange is closed, but then the exit code stays 0.
+
+Delayed prices are up to 20 minutes old. So in the first 20 minutes after the opening they count as prices from before it.
+
 ## 6. Check the units of theta and vega
 
 Interactive Brokers does not document the unit of theta. The last lines of a capture compare its Greeks with our own
@@ -121,7 +144,10 @@ Limits: [market data lines](https://www.interactivebrokers.com/docs/market-data/
 
 | Message | Meaning |
 |---|---|
-| `480 of 600 contracts`, `WARNING incomplete` | the chain is stored, with the numbers requested, not listed and received |
+| `480 of 600 answered`, `WARNING incomplete` | the chain is stored, with the numbers requested, not listed and received |
+| `only 10 of 40 contracts ... have bid and ask` | too few prices near the money although the exchange was open (step 5); the chain is stored; exit code 1 |
+| `bid and ask not checked` | no contract near the money with 7 days or more left, so nothing can be judged |
+| `no contract has IV and all four Greeks` | TWS computed nothing; exit code 1 if the exchange was open |
 | `not listed` | planned, but Interactive Brokers says there is no such contract; these are not missing |
 | `quote type unknown` | nobody can say whether the price was live, so it was not stored |
 | `no quote arrived` | no answer for bid or ask within 10 seconds |
@@ -133,7 +159,7 @@ Limits: [market data lines](https://www.interactivebrokers.com/docs/market-data/
 | `another capture is still running` | only one capture at a time |
 
 A lost connection ends the run; start it again and a new, complete chain is stored next to the incomplete one. The
-command ends with exit code 0 only if every chain is complete. A dry run ends with 1 if the connection was lost.
+command ends with exit code 0 only if every chain is complete and, with the exchange open, has bids, asks and Greeks. A dry run ends with 1 if the connection was lost.
 
 ## What it cannot do
 

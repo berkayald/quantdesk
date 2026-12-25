@@ -58,6 +58,12 @@ POLL = 0.1  # seconds between two looks at the open quotes
 CONNECTION_LOST = {1100, 2110}  # TWS lost Interactive Brokers, although we still have TWS
 ALL_WELL = {2104, 2106, 2158}  # "data farm connection is OK"
 NO_SUCH_CONTRACT = 200
+# When the exchange is open, fewer contracts with both bid and ask than this give a warning. Only contracts
+# whose missing bid would be odd are counted: near the money and not about to expire. See docs/IBKR.md.
+MIN_QUOTED = 0.8
+NEAR_MONEY = 0.05  # largest distance of the strike from the price, as a fraction of the price
+NEAR_DAYS = 7  # least number of calendar days to the last trading day
+DELAY = timedelta(minutes=20)  # delayed prices are up to this old
 # Set to True only after a real run has confirmed the units with ``unit_check``.
 UNITS_VERIFIED = False
 
@@ -626,6 +632,31 @@ def is_open(details, now: datetime) -> bool | None:
         return None
 
 
+def with_bid_and_ask(quotes: pd.DataFrame) -> pd.Series:
+    """Which contracts have a buyer and a seller. A price of 0 means that there is none."""
+    return (quotes["bid"].astype(float) > 0) & (quotes["ask"].astype(float) > 0)
+
+
+def with_greeks(quotes: pd.DataFrame) -> pd.Series:
+    """Which contracts have an implied volatility and all four Greeks."""
+    return quotes[["iv", "delta", "gamma", "theta", "vega"]].notna().all(axis=1)
+
+
+def should_be_quoted(quotes: pd.DataFrame, price: float, day: date) -> pd.Series:
+    """Which contracts normally have bid and ask while the exchange is open.
+
+    Judged by the price of today, so contracts recorded before that the market has left behind do not count.
+    """
+    near = (quotes["strike"].astype(float) / price - 1).abs() <= NEAR_MONEY + 1e-9
+    return near & (pd.to_datetime(quotes["last_trade_date"]) >= pd.Timestamp(day + timedelta(days=NEAR_DAYS)))
+
+
+def quotes_from_open_hours(details, quotes: pd.DataFrame, start: datetime, end: datetime) -> bool:
+    """Whether the exchange was surely open when these prices were made, delayed ones up to ``DELAY`` earlier."""
+    delayed = quotes["quote_type"].str.startswith("delayed").any()
+    return is_open(details, start - DELAY if delayed else start) is True and is_open(details, end) is True
+
+
 def unit_check(quotes: pd.DataFrame, session_date: date, rate: float = 0.0375) -> dict[str, float] | None:
     """The source's theta and vega divided by our own Black-Scholes values for the same volatility.
 
@@ -663,6 +694,26 @@ def _recorded_before(underlying: str, root: str | Path | None, now: datetime, sa
     return found
 
 
+def _check_contents(plan: Plan, quotes: pd.DataFrame, start: datetime, end: datetime, say: Callable) -> bool:
+    """Say if bids and asks or Greeks are missing. True if that is a fault, as the exchange was open."""
+    was_open = quotes_from_open_hours(plan.details, quotes, start, end)
+    day = start.astimezone(ZoneInfo(plan.details.timeZoneId)).date()
+    judged = with_bid_and_ask(quotes)[should_be_quoted(quotes, plan.price, day)]
+    which = f"within {NEAR_MONEY:.0%} of the price and with {NEAR_DAYS} days or more left"
+    few = len(judged) > 0 and judged.mean() < MIN_QUOTED
+    if not len(judged):
+        say(f"  NOTE bid and ask not checked: no contract is {which}")
+    elif few and was_open:
+        say(f"  WARNING only {judged.sum()} of {len(judged)} contracts {which} have bid and ask")
+    elif few:
+        say(f"  NOTE {judged.sum()} of {len(judged)} contracts {which} have bid and ask; the prices were not")
+        say("  surely made while the exchange was open, so this can be normal")
+    no_greeks = not with_greeks(quotes).any()
+    if no_greeks:
+        say("  WARNING no contract has IV and all four Greeks")
+    return was_open and (few or no_greeks)
+
+
 def run(
     desk: Desk,
     underlyings: Sequence[Underlying],
@@ -682,7 +733,8 @@ def run(
     no new contract is downloaded at all, only those recorded before. If all its contracts are more than
     ``max_total``, those recorded before are downloaded and the new ones closest to the price, as many as fit.
 
-    Returns 0 if everything is complete, 1 if anything is missing, 2 if ``max_contracts`` was exceeded.
+    Returns 0 if everything is complete, 1 if anything is missing, also bids and asks or Greeks while the
+    exchange was open, 2 if ``max_contracts`` was exceeded.
     """
     from ib_async import RequestError
 
@@ -768,7 +820,7 @@ def run(
         return 2 if over else int(failed)
 
     for plan in plans:
-        name = plan.underlying.symbol
+        name, start = plan.underlying.symbol, desk.clock()
         try:
             result = desk.capture(plan, root)
         except (ValueError, OSError) as exc:  # one chain that cannot be stored must not cost the others
@@ -776,7 +828,11 @@ def run(
             failed = True
             continue
         failed |= not result.complete
-        say(f"{name}: {result.received} of {plan.to_download} contracts in {_minutes(result.seconds)}")
+        answered = f"{name}: {result.received} of {plan.to_download} answered"
+        if result.quotes is not None:
+            answered += f"; {with_bid_and_ask(result.quotes).sum()} with bid and ask"
+            answered += f"; {with_greeks(result.quotes).sum()} with IV and Greeks"
+        say(f"{answered}; {_minutes(result.seconds)}")
         if result.path is None:
             say(f"  ERROR nothing stored for {name}")
         else:
@@ -785,6 +841,8 @@ def run(
         if not result.complete:
             reasons = ", ".join(f"{n} {why}" for why, n in result.problems.items())
             say(f"  WARNING incomplete: {reasons}")
+        if result.quotes is not None:
+            failed |= _check_contents(plan, result.quotes, start, desk.clock(), say)
         if result.quotes is not None and not UNITS_VERIFIED:
             day = desk.clock().astimezone(ZoneInfo(plan.details.timeZoneId)).date()
             ratio = unit_check(result.quotes, day)

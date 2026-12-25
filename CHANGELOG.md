@@ -17,6 +17,9 @@
   `--max-contracts` limits the new contracts, `--max-total` all of them.
 - `quantdesk capture` requests the price of an underlying up to three times, 20 seconds each, before it gives up, and
   then shows what TWS said. In the first run against a real TWS the price of SPY was missing in two of three runs.
+- `quantdesk capture` says how many contracts have both bid and ask and how many have IV and Greeks. "48 of 48" only
+  meant that TWS had answered, also with "no price". With the exchange open, fewer than 80% of the contracts near the
+  money with both prices, or no IV and Greeks at all, give a warning and exit code 1. The stored data are unchanged.
 - CI run on Windows.
 - CI run on Python 3.10 with the oldest allowed version of every dependency.
 - README notes on known limits of the bootstrap, the volatility cap and the rotation backtest.
