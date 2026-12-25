@@ -777,7 +777,7 @@ def test_one_new_underlying_over_the_limit_does_not_stop_the_followed_ones(tmp_p
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(storage, "stored_contracts", stored_contracts)
         code, said = run(fake, tmp_path, days=(9,), underlyings=(SPY, SPY), max_contracts=5)
-    assert code == 2 and said.count("more than the limit") == 2 and said.count("6 of 82 contracts") == 1
+    assert code == 2 and said.count("more than the limit") == 2 and said.count("6 of 82 answered") == 1
 
 
 def test_dry_run_tells_that_a_limit_is_exceeded():
@@ -962,7 +962,7 @@ def test_contracts_that_do_not_exist_are_counted_apart(tmp_path):
     # 90 is out of range by the time the price is known, 110 is planned but not listed
     assert (got["contracts_requested"] == 16).all() and (got["contracts_unlisted"] == 4).all()
     assert (got["contracts_received"] == 12).all() and len(got) == 12
-    assert code == 0 and "12 of 12 contracts" in said and "no longer listed" not in said  # they never were
+    assert code == 0 and "12 of 12 answered" in said and "no longer listed" not in said  # they never were
     assert "12 contracts to download, 16 planned, 4 not listed" in said
 
 
@@ -997,7 +997,7 @@ def test_connection_lost_during_the_plan_does_not_look_complete(tmp_path):
 
     fake.reqContractDetails = lose
     code, said = run(fake, tmp_path)
-    assert code == 1 and "0 of 16 contracts" in said and "nothing stored for SPY" in said
+    assert code == 1 and "0 of 16 answered" in said and "nothing stored for SPY" in said
     assert not list(tmp_path.rglob("*.parquet"))
 
 
@@ -1069,7 +1069,7 @@ def test_a_contract_stays_open_until_its_last_value(tmp_path, last):
     empty = {name: None if name in ("modelGreeks", "marketDataType") else np.nan for name in news}
     fake.changes = {(k, r): empty for k in fake.strikes for r in "CP"}
     fake.later = [(6.0, news)]
-    assert run(fake, tmp_path)[0] == 0
+    assert "20 of 20 answered" in run(fake, tmp_path)[1]
     got = storage.read_chains("SPY", root=tmp_path)
     assert got[column].to_list() == [value] * 20
 
@@ -1091,7 +1091,8 @@ def test_a_changing_quote_is_stored_with_the_underlying_of_its_last_change(tmp_p
 def test_one_sided_quote_is_stored(tmp_path, side, other):
     fake = flat()
     fake.changes = {(k, r): {other: np.nan} for k in fake.strikes for r in "CP"}
-    assert run(fake, tmp_path)[0] == 0
+    code, said = run(fake, tmp_path)
+    assert code == 1 and "20 of 20 answered; 0 with bid and ask" in said
     got = storage.read_chains("SPY", root=tmp_path)
     assert got[side].notna().all() and got[other].isna().all()
 
@@ -1118,7 +1119,7 @@ def test_connection_lost_within_a_request(tmp_path):
 
     fake.reqMktData = request
     code, said = run(fake, tmp_path, lines=5)
-    assert code == 1 and re.search(r"SPY: \d+ of 20 contracts", said) and "connection lost" in said
+    assert code == 1 and re.search(r"SPY: \d+ of 20 answered", said) and "connection lost" in said
 
 
 def test_each_row_has_the_underlying_of_its_own_moment(tmp_path):
@@ -1547,6 +1548,154 @@ def test_closed_exchange_gives_a_warning(tmp_path, now, hours, warned):
     fake.stock.liquidHours = hours
     code, said = run(fake, tmp_path)
     assert code == 0 and ("the exchange" in said) == (warned is not None) and (warned or "") in said
+
+
+# --- how much of the answer is a real quote
+
+NO_QUOTE = {"bid": -1.0, "ask": -1.0}
+CLOSED = "20261221:CLOSED"
+
+
+def lacking(count, strikes=(96.0, 98.0, 100.0, 102.0, 104.0), values=NO_QUOTE):
+    """A chain of 20 contracts near the money; the first ``count`` of 10 pairs of strike and right lack ``values``."""
+    fake = flat(strikes=strikes)
+    pairs = [(k, r) for k in strikes for r in "CP"]
+    fake.changes = {pair: values for pair in pairs[:count]}
+    return fake
+
+
+def summary(said):
+    return next(line for line in said.splitlines() if " answered" in line)
+
+
+@pytest.mark.parametrize(
+    "values, quoted, greeks",
+    [
+        ({}, 20, 20),
+        (NO_QUOTE, 14, 20),
+        ({"bid": -1.0}, 14, 20),
+        ({"ask": np.nan}, 14, 20),
+        ({"bid": 0.0}, 14, 20),  # nobody buys
+        ({"ask": 0.0}, 14, 20),
+        ({"modelGreeks": None}, 20, 14),
+        ({"modelGreeks": OptionComputation(0, impliedVol=0.2)}, 20, 14),
+        ({"modelGreeks": OptionComputation(0, delta=0.5, gamma=0.1, theta=-0.1, vega=0.1)}, 20, 14),
+        ({**NO_QUOTE, "modelGreeks": None}, 14, 14),
+    ],
+)
+def test_summary_counts_quotes_and_greeks(tmp_path, values, quoted, greeks):
+    """Three of ten pairs of strike and right lack something, on two expiries."""
+    said = run(lacking(3, values=values), tmp_path)[1]
+    assert summary(said).startswith(
+        f"SPY: 20 of 20 answered; {quoted} with bid and ask; {greeks} with IV and Greeks;"
+    )
+
+
+def test_summary_counts_what_is_stored(tmp_path):
+    fake = lacking(4)
+    fake.changes[(104.0, "P")] = {"modelGreeks": None}
+    said = run(fake, tmp_path)[1]
+    got = storage.read_chains("SPY", root=tmp_path)
+    assert f"; {(got['bid'].notna() & got['ask'].notna()).sum()} with bid and ask;" in summary(said)
+    assert f"; {got['iv'].notna().sum()} with IV and Greeks;" in summary(said)
+
+
+def test_both_first_real_captures_are_told_apart(tmp_path):
+    """24 December 2026, exchange closed: neither had a bid or ask, only SPX had IV and Greeks."""
+    for greeks in (True, False):
+        fake = lacking(10, values=NO_QUOTE if greeks else {**NO_QUOTE, "modelGreeks": None})
+        fake.stock.liquidHours = CLOSED
+        code, said = run(fake, tmp_path / str(greeks))
+        assert code == 0 and f"20 of 20 answered; 0 with bid and ask; {20 * greeks} with IV" in said
+        assert "NOTE 0 of 20" in said and "WARNING only" not in said
+        assert ("WARNING no contract has IV" in said) != greeks
+
+
+@pytest.mark.parametrize("missing, low", [(0, False), (2, False), (3, True), (10, True)])
+@pytest.mark.parametrize("hours, is_open", [(HOURS, True), (CLOSED, False), ("", False)])
+def test_few_quotes_are_a_fault_only_while_the_exchange_is_open(tmp_path, missing, low, hours, is_open):
+    """Exactly 80% is enough."""
+    fake = lacking(missing)
+    fake.stock.liquidHours = hours
+    code, said = run(fake, tmp_path)
+    assert code == int(low and is_open)
+    assert (f"WARNING only {20 - 2 * missing} of 20 contracts" in said) == (low and is_open)
+    assert (f"NOTE {20 - 2 * missing} of 20 contracts" in said) == (low and not is_open)
+
+
+@pytest.mark.parametrize("hours, is_open", [(HOURS, True), (CLOSED, False), ("", False)])
+@pytest.mark.parametrize("missing", [9, 10])
+def test_no_greeks_at_all_gives_its_own_warning(tmp_path, hours, is_open, missing):
+    fake = lacking(missing, values={"modelGreeks": None})
+    fake.stock.liquidHours = hours
+    code, said = run(fake, tmp_path)
+    assert ("WARNING no contract has IV and all four Greeks" in said) == (missing == 10)
+    assert code == int(missing == 10 and is_open) and "have bid and ask" not in said
+
+
+def test_far_contracts_without_a_bid_are_normal(tmp_path):
+    """Strikes 5% away still count, those farther away do not, however many they are."""
+    far = (70.0, 80.0, 90.0, 94.9, 105.1, 110.0, 120.0, 130.0)
+    fake = flat(strikes=(95.0, 105.0, *far))
+    fake.changes = {(k, r): {"bid": 0.0} for k in far for r in "CP"}
+    code, said = run(fake, tmp_path, strikes=(0.7, 1.3), steps={"SPY": 0.1})
+    assert code == 0 and "40 of 40 answered; 8 with bid and ask" in said and "have bid and ask" not in said
+    fake.changes = {(k, r): {"bid": 0.0} for k in (95.0, 105.0) for r in "CP"}
+    code, said = run(fake, tmp_path / "near", strikes=(0.7, 1.3), steps={"SPY": 0.1})
+    assert code == 1 and "WARNING only 0 of 8 contracts" in said
+
+
+def test_followed_contracts_do_not_cause_the_warning_after_a_jump(tmp_path):
+    """The price jumps by 30%: what was near the money yesterday lost its bid and is still recorded."""
+    old, new = (98.0, 100.0, 102.0), (127.4, 130.0, 132.6)
+    first = flat(strikes=old)
+    assert run(first, tmp_path, strikes=(0.98, 1.02), steps={"SPY": 0.1})[0] == 0
+    fake = flat(price=130.0, strikes=old + new)
+    fake.now = fake.start = NOON + timedelta(days=1)
+    fake.changes = {(k, r): {"bid": 0.0} for k in old for r in "CP"}
+    code, said = run(fake, tmp_path, days=(8, 24), strikes=(0.98, 1.02), steps={"SPY": 0.1})
+    assert "12 of them recorded before, 12 new" in said and "24 of 24 answered; 12 with bid and ask" in said
+    assert code == 0 and "have bid and ask" not in said
+
+
+def test_contracts_about_to_expire_are_not_judged(tmp_path):
+    """Two days before the end a strike 4% away may have no buyer; seven days before it still counts."""
+    code, said = run(lacking(10), tmp_path, days=(2,))
+    assert code == 0 and "NOTE bid and ask not checked" in said and "WARNING" not in said
+    for days, judged in ((6, False), (7, True)):
+        fake = lacking(10)
+        expiry = f"{NOON + timedelta(days=days):%Y%m%d}"
+        fake.chains = [fake.chain("SPY", [expiry])]
+        code, said = run(fake, tmp_path / str(days), days=(days,))
+        assert (code == 1) == ("WARNING only 0 of 10" in said) == judged
+
+
+@pytest.mark.parametrize(
+    "option_type, start, seconds, fault",
+    [
+        (1, "14:30", 0, True),  # the opening bell
+        (3, "14:30", 0, False),  # delayed prices are from before it
+        (3, "14:49", 0, False),
+        (3, "14:50", 0, True),
+        (4, "14:49", 0, False),
+        (3, "14:49", 58, False),  # the first of them are
+        (1, "20:59", 0, True),
+        (1, "20:59", 58, False),  # ends after the closing bell
+    ],
+)
+def test_prices_must_come_from_open_hours(tmp_path, option_type, start, seconds, fault):
+    fake = lacking(10)
+    fake.option_type = option_type
+    hour, minute = map(int, start.split(":"))
+    fake.now = fake.start = NOON.replace(hour=hour, minute=minute) + timedelta(seconds=seconds)
+    code, said = run(fake, tmp_path, lines=4)
+    assert code == int(fault) and ("WARNING only 0 of 20" in said) == fault and ("NOTE 0 of 20" in said) != fault
+
+
+def test_nothing_stored_has_no_counts(tmp_path):
+    fake = lacking(10, values={"bid": np.nan, "ask": np.nan})
+    code, said = run(fake, tmp_path)
+    assert code == 1 and "0 of 20 answered" in said and "with bid and ask" not in said and "no contract" not in said
 
 
 def test_only_one_capture_at_a_time(tmp_path):
