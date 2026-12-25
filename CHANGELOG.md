@@ -33,6 +33,10 @@
   first run on real data.
 - First result of the forecast test, unchanged: no evidence that HAR+VIX beats the adjusted VIX (gain 0.7% of the QLIKE,
   p = 0.80), and none that the gap predicts CNDR (p = 0.55). The first gate of the roadmap is not passed.
+- `quantdesk price-action-test`: do three price rules (weekly close, sweep of the low, breakout) on 25 funds earn more
+  than ordinary days of the same fund after costs? The signals of all funds are shifted together, Holm corrects for three
+  rules, and 2000 to 2020 decides. A side question that passes no gate. Rules, funds, false alarms and power are in
+  `docs/PRICE_ACTION_TEST.md`, written before the first run on real data.
 
 ### Changed
 - Roadmap: a sharper central question, capped-loss strategies for v0.4 and three gates before real money.
