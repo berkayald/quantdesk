@@ -4,6 +4,13 @@ Three simple rules from common technical analysis, bought at the open after the 
 fixes the rules, the funds, the measures and the answer. It was written before the code was run on real data. Later
 changes are marked as "after seeing the result".
 
+Result of attempt 1, code dab576e: **no evidence** for any of the three rules ([report](results/price-action-test-1.md)).
+How to read it:
+
+- K1 and K3 lie below zero with their whole 95% interval only after costs. Before costs neither differs significantly
+  from ordinary days (Holm-corrected p of 0.42 and 0.70), so the opposite of the rule is no finding either.
+- K2 has a small gain before costs that chance explains well (p = 0.71). An advantage below 0.61% per trade is often missed.
+
 This is a side question of v0.4. The rules forecast direction, which the main plan avoids. A "yes" passes none of the
 three gates in the [roadmap](ROADMAP.md).
 

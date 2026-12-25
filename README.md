@@ -18,6 +18,10 @@ forecasts. See the [roadmap](docs/ROADMAP.md).
 [no evidence](docs/results/forecast-test-1.md) that our 21-day volatility forecast beats the VIX (p = 0.80), nor that
 the gap between the two predicts the return of an iron condor index.
 
+**Second result:** three simple price rules on 25 funds showed [no evidence](docs/results/price-action-test-1.md) of an
+advantage over ordinary days from 2000 to 2020. After costs of 0.20% all three fell behind them: by 0.13% per week
+held (weekly close), 0.13% per trade (sweep of the low) and 0.32% per trade (breakout).
+
 > Research and education only. Model prices are not market quotes and nothing here is investment advice.
 
 ## What it does
