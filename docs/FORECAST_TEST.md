@@ -4,6 +4,8 @@ Can past prices improve on what the VIX already says about the volatility of the
 days? This page fixes the models, the measures and the rule for the answer. It was written before the code was run on
 real data. Later changes are marked as "after seeing the result", with the number of the attempt.
 
+Result of attempt 1, code 0ba4f08: **no** ([report](results/forecast-test-1.md)).
+
 ```bash
 pip install -e ".[data]"
 quantdesk forecast-test --data "C:\quant-data" --out report.md

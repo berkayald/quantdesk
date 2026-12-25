@@ -14,6 +14,10 @@ It grew out of real trade analyses (MagnaChip, Nvidia, a space-sector ETF) and i
 step by step into a research tool and an MSc thesis on whether news sentiment improves volatility
 forecasts. See the [roadmap](docs/ROADMAP.md).
 
+**First result:** in a walk-forward test on the S&P 500 from 2000 to 2026 there was
+[no evidence](docs/results/forecast-test-1.md) that our 21-day volatility forecast beats the VIX (p = 0.80), nor that
+the gap between the two predicts the return of an iron condor index.
+
 > Research and education only. Model prices are not market quotes and nothing here is investment advice.
 
 ## What it does
