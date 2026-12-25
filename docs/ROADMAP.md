@@ -18,7 +18,8 @@ because it is the first of the three gates below. Its rules are in [FORECAST_TES
 
 v0.4 also has a side question: do three simple price rules on 25 funds earn more than ordinary days after costs? The rules
 forecast direction, which the main plan avoids, so a "yes" passes none of the gates below. They were fixed in advance in
-[PRICE_ACTION_TEST.md](PRICE_ACTION_TEST.md).
+[PRICE_ACTION_TEST.md](PRICE_ACTION_TEST.md). First result (December 2026):
+[no evidence for any of the three](results/price-action-test-1.md).
 
 Option chains come first because old bid/ask quotes and implied volatilities are hard to get later:
 every day not saved is lost. News archives can be downloaded afterwards.
@@ -46,5 +47,5 @@ Three gates before any real money, in this order:
 | 1 Data | Daily prices (Yahoo, CSV); option chains from IBKR; VIX and CNDR history from Cboe; daily prices of 25 funds for the price action test | GDELT, Finnhub, FRED v0.5; LSEG v0.6 |
 | 2 Storage | Option chains in Parquet, read with DuckDB; recording with `quantdesk capture`, each contract until it expires | |
 | 3 Models | GARCH, HAR with and without the VIX, Monte Carlo, option scanner on model prices, theme rotation | IV surface and real prices v0.3; news sentiment v0.5 |
-| 4 Validation | Theme backtest with costs and a random-pick test; size and power tests for the variance ratio and event study; walk-forward forecast test with Diebold-Mariano (`quantdesk forecast-test`), [first result: no](results/forecast-test-1.md); shift test for price rules on many funds with costs (`quantdesk price-action-test`), not run on real data yet | Option backtest v0.4; news vs GARCH v0.6 |
+| 4 Validation | Theme backtest with costs and a random-pick test; size and power tests for the variance ratio and event study; walk-forward forecast test with Diebold-Mariano (`quantdesk forecast-test`), [first result: no](results/forecast-test-1.md); shift test for price rules on many funds with costs (`quantdesk price-action-test`), [first result: no](results/price-action-test-1.md) | Option backtest v0.4; news vs GARCH v0.6 |
 | 5 Outputs | Report, rotation, capture, forecast-test and price-action-test commands, first skill | Positions and Greeks v0.3; journal and `option-check` v0.4; daily brief and stop alerts v0.5 |

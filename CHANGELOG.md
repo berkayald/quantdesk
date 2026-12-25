@@ -37,6 +37,8 @@
   than ordinary days of the same fund after costs? The signals of all funds are shifted together, Holm corrects for three
   rules, and 2000 to 2020 decides. A side question that passes no gate. Rules, funds, false alarms and power are in
   `docs/PRICE_ACTION_TEST.md`, written before the first run on real data.
+- First result of the price action test, unchanged: no evidence of an advantage for any of the three rules. After costs all
+  three fell behind ordinary days; before costs no difference is significant (Holm-corrected p from 0.42 to 0.71).
 
 ### Changed
 - Roadmap: a sharper central question, capped-loss strategies for v0.4 and three gates before real money.
