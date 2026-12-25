@@ -266,13 +266,19 @@ def test_report_columns(monkeypatch, invented):
     assert "before costs: +3.450%" in text and text.count(": yes** by the rule") == 3
 
 
-def test_answer_lines():
+def test_answer_lines(monkeypatch):
+    monkeypatch.setitem(pr.DETECTABLE, pa.RULES[2], (0.0091, 0.0071))
+
     def line(answer, gross):
-        e = pa.Estimate(100, 100, gross, 0.002, 0.001, np.arange(1, 100) / 30, 0.0)
+        e = pa.Estimate(100, 100, gross, 0.002, 0.001, np.arange(1, 100) / 30, 0.0, 5.0)
         return pr.answer_line(pa.RULES[2], e, pa.Verdict(answer, 1, 1, ()))
 
-    assert "does not prove that there is none: +0.2" in line("no evidence", 0.001)
-    assert "whole 95% interval after costs lies below zero" in line("no evidence", -0.003)
+    # the 95th of 99 shifts is 95 / 30 standard errors, and a fund has five trades in a year
+    unsure = line("no evidence", 0.001)
+    assert "After costs -0.100% (-0.417% to +0.217%) per trade, or -0.5% (-2.1% to +1.1%) per fund and year" in unsure
+    assert "80% probability: 0.71% per trade, or 3.6% per fund and year. This does not prove" in unsure
+    assert "whole interval lies below zero" in line("no evidence", -0.003)
+    assert "interval" not in line("no evidence", 0.0) + unsure
     assert "significantly worse" in line("negative", -0.01) and "(-1.000%)" in line("negative", -0.01)
     assert "**K3 breakout: yes** " in line("yes", 0.01) and "+0.800% per trade after costs" in line("yes", 0.01)
 

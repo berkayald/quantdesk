@@ -533,6 +533,7 @@ def test_smallest_p():
 def test_the_simulation_prints_both_parts(monkeypatch, capsys):
     rows = np.array([[0.04, 0.5, 0.01, 1.0, 1.0, 0.012, -0.001, 0.0, 0.002], [0.9, 0.5, 0.6, 1.0, 1.0, 1.0, 1, 1, 1]])
 
+    borders = np.array([[0.01, 0.5, 0.9, 0, 0, 0, 0.001, 0, 0], [0.01, 0.01, 0.9, 0, 1, 0, 0.003, 0, 0]])
     asked = []
 
     class Pool:
@@ -549,6 +550,9 @@ def test_the_simulation_prints_both_parts(monkeypatch, capsys):
             if function.func is sim.null_run:
                 asked.append((seeds[0], len(seeds)))
                 return [rows[seed % 2] for seed in seeds]
+            if function.func is sim.border_run or function.func == sim.border_run:
+                asked.append((seeds[0], len(seeds)))
+                return [borders[seed % 2] for seed in seeds]
             assert function.keywords == {"level": pa.LEVEL}
             steps = [i % 6 for i in range(18)]
             return [[(float(k > 2), 0.01 * k, 0.02 * k, 0.03 * k) for k in steps] for _ in seeds]
@@ -563,8 +567,35 @@ def test_the_simulation_prints_both_parts(monkeypatch, capsys):
     assert asked == [(0, 4)] * 3 + [(sim.CHECK_SEED, 4)] * 3
     sim.main(["--part", "power", "--power-runs", "2"])
     said = capsys.readouterr().out
-    assert said.count("probability: 2.80% before costs, 5.60% after costs, 8.40% against the rest") == 3
+    assert said.count("probability: 2.80% before costs, 5.60% after costs, 8.4% per fund and year") == 3
     assert "K2 sweep of the low | 0.40% | 0.0% | 0.00%" in said and "level" not in said
+    asked.clear()
+    sim.main(["--part", "border", "--runs", "4"])
+    said = capsys.readouterr().out
+    line = "| 4 | 100.0%, 50.0%, 0.0% | 100.00% (51.01% to 100.00%) | 50.00% (15.00% to 85.00%) | +0.200%, +0.000%"
+    assert said.count(line) == 3 and f"level {pa.LEVEL:g}" in said and asked == [(sim.BORDER_SEED, 4)] * 3
+    assert "against" not in said and "put in" not in said
+
+
+def test_the_advantage_at_the_border_pays_the_costs_and_no_more(monkeypatch):
+    monkeypatch.setattr(sim, "SHIFTS", 99)
+    r = np.array(sim.border_run(5, "normal", 0.05))
+    assert len(r) == 9 and all(0 < p <= 1 for p in r[:3]) and set(r[3:6]) <= {0.0, 1.0}
+    # so the result after costs is that of the same history without any advantage and without costs
+    np.testing.assert_allclose(r[6:], sim.null_run(5, "normal")[6:], atol=2e-5)
+    # and the answers follow the level
+    monkeypatch.setattr(sim.pa, "decide", lambda s, e, level: {n: pa.Verdict("yes", 0, level, ()) for n in e})
+    assert sim.border_run(5, "normal", 0.05)[3:6] == [1.0, 1.0, 1.0]
+
+
+def test_trades_in_a_year():
+    """24 trades in 756 days, or weeks, of both funds together; days without a price do not count."""
+    entries = np.zeros((504, 2), dtype=bool)
+    entries[:160:10, 0] = entries[:80:10, 1] = True
+    returns = np.random.default_rng(2).normal(size=(504, 2))
+    returns[252:, 1] = np.nan
+    assert pa.estimate(sample(entries, returns, hold=0), ALWAYS).per_year == pytest.approx(24 / 3)
+    assert pa.estimate(sample(entries, returns, joined=True, hold=0), ALWAYS).per_year == pytest.approx(24 / 756 * 52)
 
 
 def test_one_run_of_the_simulation(monkeypatch):
@@ -576,5 +607,9 @@ def test_one_run_of_the_simulation(monkeypatch):
     assert all(yes == 1 for yes, gross in zip(p[3:6], p[6:], strict=True) if gross < 0)
     none, k1, k2, k3 = sim.power_run(3, 0.05)
     assert none[0] == 0 and [r[0] for r in (k1, k2, k3)] == [1, 1, 1]
-    assert k1[1] < 0.6 * k1[3] and k1[3] == pytest.approx(0.02, abs=0.004)
-    assert k2[1] - k2[2] == pytest.approx(pa.COST) and k2[3] == pytest.approx(0.045, abs=0.01)
+    # more than half of all weeks have a K1 signal, so more than half of its advantage is in the ordinary weeks too
+    assert 0.3 * 0.02 < k1[1] < 0.6 * 0.02 and k2[1] == pytest.approx(0.04, abs=0.01)
+    assert k2[1] - k2[2] == pytest.approx(pa.COST)
+    # K1 holds a fund in about 30 weeks of a year, K2 and K3 come a few times
+    assert none[3] / none[2] == pytest.approx(k1[3] / k1[2])  # the trades do not depend on the advantage
+    assert 26 < k1[3] / k1[2] < 36 and 1 < k2[3] / k2[2] < 8 and 1 < k3[3] / k3[2] < 8

@@ -216,6 +216,7 @@ class Estimate:
     error: float  # standard error of gross
     shifted: np.ndarray  # sorted sizes of the t statistic after every shift, without costs
     against_rest: float  # mean of weeks with a signal less that of weeks without
+    per_year: float = math.nan  # trades (K1: weeks held) of one fund in one year
 
     @property
     def net(self) -> float:
@@ -303,9 +304,10 @@ def estimate(
         shifted = np.abs(means[1:] / errors[1:])
     positions = count_positions(entries, excess, sample.joined)
     others = excess[np.isfinite(excess) & ~entries]
+    years = np.isfinite(excess).sum() / (52 if sample.joined else 252)
     return Estimate(
         n, positions, float(means[0]), cost * positions / n, float(errors[0]), np.sort(shifted[np.isfinite(shifted)]),
-        float(means[0] - others.mean()) if len(others) else float("nan"),
+        float(means[0] - others.mean()) if len(others) else float("nan"), n / years,
     )  # fmt: skip
 
 

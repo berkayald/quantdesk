@@ -11,7 +11,7 @@ from __future__ import annotations
 import argparse
 import math
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from functools import partial
@@ -30,6 +30,7 @@ LOG_VARIANCE_SD = 0.9
 LEVERAGE = 0.6  # correlation between a loss today and a rise of the log variance
 MARKET = 0.16 / math.sqrt(252)
 CHECK_SEED = 1_000_000  # first seed of the histories that check the level; those that set it start at 0
+BORDER_SEED = 2_000_000  # first seed of the histories in which the advantage only pays the costs
 SHIFTS = 999  # shifts drawn per history; the real test uses all
 
 
@@ -137,28 +138,54 @@ def null_run(seed: int, world: str) -> list[float]:
     return [f(e) for f in (lambda e: e.p_gross, lambda e: e.p_yes, lambda e: e.gross) for e in found.values()]
 
 
-def power_run(seed: int, level: float) -> list[tuple[float, float, float, float]]:
-    """For each rule and advantage: the answer yes (1 or 0), and the result before and after costs and against the rest.
+def improved(prices: pa.Prices, sample: pa.Sample, advantage: float) -> pa.Sample:
+    """The same signals, but each trade (K1: each week held) earns ``advantage`` more."""
+    calendar = prices.close.index
+    better = with_advantage(prices, held_days(sample, calendar), advantage / (5 if sample.joined else pa.HOLD))
+    make = pa.weekly_sample if sample.joined else pa.daily_sample
+    # the signals stay those of the first world: only what follows them changes
+    fresh = make(better, pd.DataFrame(False, sample.entries.index, prices.close.columns), pa.FUNDS)
+    return pa.Sample(sample.entries, fresh.returns, fresh.ends, fresh.lags, fresh.joined)
+
+
+def border_run(seed: int, world: str, level: float) -> list[float]:
+    """When the advantage of each rule only pays its costs: three p-values for "yes", three answers, three results.
+
+    Part of an advantage raises the mean of ordinary days, so the advantage put in is larger than the costs: it is the
+    one that raises the result before costs by exactly the costs. Each rule gets it in its own copy of the history,
+    because trades of two rules on the same days would earn both.
+    """
+    prices = invent(np.random.default_rng([seed, list(WORLDS).index(world)]), WORLDS[world], _calendar())
+    changed = {}
+    for name, sample in pa.samples(prices).items():
+        before = pa.net_excess(sample, [pa.DECISION], 0.0)
+        cost = before - pa.net_excess(sample, [pa.DECISION])
+        gain = pa.net_excess(improved(prices, sample, cost), [pa.DECISION], 0.0) - before
+        changed[name] = improved(prices, sample, cost * cost / gain)
+    found = _estimates(changed, seed)
+    answers = pa.decide(changed, found, level)
+    return [
+        *(e.p_yes for e in found.values()),
+        *(float(v.answer == "yes") for v in answers.values()),
+        *(e.net for e in found.values()),
+    ]
+
+
+def power_run(seed: int, level: float) -> list[tuple[float, ...]]:
+    """For each rule and advantage: the answer yes (1 or 0), the results before and after costs, and in a year.
 
     Only one rule at a time has an advantage; the other two are tested with it, as Holm's correction needs.
     """
-    calendar = _calendar()
-    rng = np.random.default_rng([seed, 100])
-    prices = invent(rng, WORLDS["normal"], calendar)
+    prices = invent(np.random.default_rng([seed, 100]), WORLDS["normal"], _calendar())
     plain = pa.samples(prices)
     base = _estimates(plain, seed)
     out = []
     for name, advantages in ADVANTAGES.items():
-        held = held_days(plain[name], calendar)
         for advantage in advantages:
-            better = with_advantage(prices, held, advantage / (5 if plain[name].joined else pa.HOLD))
-            make = pa.weekly_sample if plain[name].joined else pa.daily_sample
-            # the signals stay those of the first world: only what follows them changes
-            fresh = make(better, pd.DataFrame(False, plain[name].entries.index, prices.close.columns), pa.FUNDS)
-            changed = pa.Sample(plain[name].entries, fresh.returns, fresh.ends, fresh.lags, fresh.joined)
+            changed = improved(prices, plain[name], advantage)
             e = pa.estimate(changed, pa.DECISION, shifts=partial(_shifts, seed))
             verdict = pa.decide({**plain, name: changed}, {**base, name: e}, level)[name]
-            out.append((float(verdict.answer == "yes"), e.gross, e.net, e.against_rest))
+            out.append((float(verdict.answer == "yes"), e.gross, e.net, e.net * e.per_year))
     return out
 
 
@@ -200,25 +227,31 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--runs", type=int, default=2000, help="histories per world, twice: to set and to check the level")
     p.add_argument("--power-runs", type=int, default=500, help="histories for the power")
     p.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1), help="worker processes")
-    p.add_argument("--part", choices=("alarms", "power", "all"), default="all", help="power alone uses the fixed level")
+    p.add_argument("--part", choices=("alarms", "border", "power", "all"), default="all",
+                   help="border and power alone use the fixed level")  # fmt: skip
     a = p.parse_args(argv)
     level = pa.LEVEL
-    if a.part != "power":
+    if a.part in ("alarms", "all"):
         first = _alarms(range(a.runs), a.jobs)
         _print_alarms("first histories", first, 0.05)
         level = strict_level({world: smallest_p(r[:, :3]) for world, r in first.items()})
         print(f"level: {level}", flush=True)
         _print_alarms("new histories", _alarms(range(CHECK_SEED, CHECK_SEED + a.runs), a.jobs), level)
-    if a.part != "alarms":
+    if a.part in ("border", "all"):
+        _print_border(a.runs, a.jobs, level)
+    if a.part in ("power", "all"):
         _print_power(a.power_runs, a.jobs, level)
     return 0
 
 
-def _alarms(seeds: range, jobs: int) -> dict[str, np.ndarray]:
+def _alarms(seeds: range, jobs: int, run: Callable[..., list[float]] = null_run) -> dict[str, np.ndarray]:
     with ProcessPoolExecutor(jobs) as workers:
-        return {
-            world: np.array(list(workers.map(partial(null_run, world=world), seeds, chunksize=5))) for world in WORLDS
-        }
+        return {world: np.array(list(workers.map(partial(run, world=world), seeds, chunksize=5))) for world in WORLDS}
+
+
+def _share(hits: np.ndarray) -> str:
+    low, high = wilson(int(hits.sum()), len(hits))
+    return f"{hits.mean():.2%} ({low:.2%} to {high:.2%})"
 
 
 def _print_alarms(title: str, runs: dict[str, np.ndarray], level: float) -> None:
@@ -228,25 +261,34 @@ def _print_alarms(title: str, runs: dict[str, np.ndarray], level: float) -> None
         alarm, loss = r[:, :3] < level, r[:, 6:] < 0
         cells = [", ".join(f"{a:.1%} ({b:.1%})" for a, b in zip(alarm.mean(0), (alarm & loss).mean(0), strict=True))]
         for part in (r[:, :3], r[:, 3:6]):
-            count = int((smallest_p(part) < level).sum())
-            low, high = wilson(count, len(r))
-            cells.append(f"{count / len(r):.2%} ({low:.2%} to {high:.2%})")
+            cells.append(_share(smallest_p(part) < level))
         print(" | ".join([world, str(len(r)), *cells]), flush=True)
+
+
+def _print_border(runs: int, jobs: int, level: float) -> None:
+    found = _alarms(range(BORDER_SEED, BORDER_SEED + runs), jobs, partial(border_run, level=level))
+    print(f"Every rule earns its costs and no more: share of histories with a false yes, level {level:g}")
+    print("world | histories | K1, K2, K3 alone, p only | any after Holm, p only | any yes by the rule | mean result")
+    for world, r in found.items():
+        alone = ", ".join(f"{share:.1%}" for share in (r[:, :3] < level).mean(0))
+        mean = ", ".join(f"{m:+.3%}" for m in r[:, 6:].mean(0))
+        cells = [_share(smallest_p(r[:, :3]) < level), _share(r[:, 3:6].any(axis=1))]
+        print(" | ".join([world, str(len(r)), alone, *cells, mean]), flush=True)
 
 
 def _print_power(runs: int, jobs: int, level: float) -> None:
     with ProcessPoolExecutor(jobs) as workers:
         r = np.array(list(workers.map(partial(power_run, level=level), range(runs), chunksize=2)))
-        print("rule | advantage put in | yes | mean before costs | mean after costs | against the rest")
+        print("rule | advantage put in | yes | mean before costs | mean after costs | after costs per fund and year")
         row = 0
         for name, advantages in ADVANTAGES.items():
             part = r[:, row : row + len(advantages)].mean(axis=0)
             row += len(advantages)
-            for advantage, (yes, gross, net, rest) in zip(advantages, part, strict=True):
-                print(f"{name} | {advantage:.2%} | {yes:.1%} | {gross:.2%} | {net:.2%} | {rest:.2%}")
+            for advantage, (yes, gross, net, year) in zip(advantages, part, strict=True):
+                print(f"{name} | {advantage:.2%} | {yes:.1%} | {gross:.2%} | {net:.2%} | {year:.1%}")
             found = [detectable(part[:, 0], part[:, column]) for column in (1, 2, 3)]
             print(f"{name}: found with 80% probability: {found[0]:.2%} before costs, {found[1]:.2%} after costs, "
-                  f"{found[2]:.2%} against the rest", flush=True)  # fmt: skip
+                  f"{found[2]:.1%} per fund and year", flush=True)  # fmt: skip
 
 
 if __name__ == "__main__":

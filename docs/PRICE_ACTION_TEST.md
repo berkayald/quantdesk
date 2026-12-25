@@ -187,7 +187,58 @@ funds was not the cause.
 **The level** was to be 0.05, or lower until no world has more than 5% false alarms. With the corrected error no lowering
 was needed. The error and the level were fixed before any real price was loaded.
 
-@POWER@
+**At the border.** The false yes above says little about the border, because a rule without any advantage first has to
+make up its costs. So each rule also got an advantage that raises its result before costs by exactly the costs: after costs
+nothing is left, and every yes is false. 2,000 further new histories per world, level 0.05, all three rules at the border at
+once, each in its own copy of the history.
+
+| World | K1, K2, K3 alone, p below 0.05 | At least one false yes after Holm, p only | At least one false yes by the whole rule |
+|---|---|---|---|
+| normal | 1.5%, 2.9%, 0.9% | 1.35% (0.93% to 1.96%) | 1.25% (0.85% to 1.84%) |
+| more persistent volatility | 1.9%, 3.1%, 0.7% | 1.40% (0.97% to 2.02%) | 1.40% (0.97% to 2.02%) |
+| funds move more together | 2.1%, 2.2%, 1.4% | 1.65% (1.18% to 2.31%) | 1.65% (1.18% to 2.31%) |
+
+This is below 5% in every world. It is also below 2.5%, the most to expect from a two-sided test in which only gains count.
+The mean result after costs was not exactly zero: up to 0.004% per week below it for K1, up to 0.014% per trade above it
+for K2 and up to 0.016% below it for K3. The same small shifts appear without any advantage, probably because
+a rise lifts the mean of the fund's ordinary days too, so signals after rises look slightly worse and signals after falls
+slightly better.
+
+**Power** at the fixed level of 0.05. 500 histories of the normal world; one rule at a time has an advantage. The last column
+is the share of histories with a yes by the whole rule. Per fund and year means the result per trade (K1: per week held)
+times the trades of one fund in a year: about 28 weeks for K1, 5 trades for K2 and 6 for K3.
+
+| Rule | Before costs | After costs | After costs per fund and year | Yes |
+|---|---|---|---|---|
+| K1 weekly close | 0.09% | 0.03% | 0.7% | 2.4% |
+| K1 weekly close | 0.13% | 0.07% | 2.0% | 15.8% |
+| K1 weekly close | 0.18% | 0.12% | 3.3% | 53.8% |
+| K1 weekly close | 0.22% | 0.16% | 4.6% | 88.2% |
+| K1 weekly close | 0.29% | 0.23% | 6.5% | 99.4% |
+| K1 weekly close | 0.36% | 0.30% | 8.5% | 100.0% |
+| K2 sweep of the low | 0.33% | 0.13% | 0.7% | 5.6% |
+| K2 sweep of the low | 0.50% | 0.30% | 1.5% | 23.2% |
+| K2 sweep of the low | 0.66% | 0.46% | 2.3% | 56.8% |
+| K2 sweep of the low | 0.82% | 0.62% | 3.1% | 81.2% |
+| K2 sweep of the low | 1.02% | 0.82% | 4.1% | 95.6% |
+| K2 sweep of the low | 1.23% | 1.03% | 5.1% | 99.2% |
+| K3 breakout | 0.29% | 0.09% | 0.5% | 0.8% |
+| K3 breakout | 0.44% | 0.24% | 1.4% | 14.6% |
+| K3 breakout | 0.60% | 0.40% | 2.3% | 63.2% |
+| K3 breakout | 0.75% | 0.55% | 3.2% | 91.2% |
+| K3 breakout | 0.94% | 0.74% | 4.4% | 98.6% |
+| K3 breakout | 1.14% | 0.94% | 5.5% | 100.0% |
+
+The smallest advantage after costs that is found with 80% probability, interpolated from the table:
+
+| Rule | Per trade or week held | Per fund and year |
+|---|---|---|
+| K1 weekly close | 0.15% | 4.3% |
+| K2 sweep of the low | 0.61% | 3.1% |
+| K3 breakout | 0.49% | 2.9% |
+
+A smaller advantage is often missed, so "no evidence" does not mean "no advantage". The report puts the 95% interval and
+this smallest advantage beside every "no evidence". The level is not raised to gain power.
 
 ## What this cannot show
 

@@ -11,20 +11,21 @@ from .forecast_report import _p, _table, code_version
 from .price_action_data import Panel, broken_weeks, build
 
 # found with a probability of 80% in price_action_sim: before costs, after costs
-DETECTABLE = {pa.RULES[0]: (0.0, 0.0), pa.RULES[1]: (0.0, 0.0), pa.RULES[2]: (0.0, 0.0)}
+DETECTABLE = {pa.RULES[0]: (0.0021, 0.0015), pa.RULES[1]: (0.0081, 0.0061), pa.RULES[2]: (0.0069, 0.0049)}
 OTHER_COSTS = (0.001, 0.004)
 SEEN_FROM = "2021-01-01"  # the pre-test covered this time
 UNIT = {pa.RULES[0]: "week held", pa.RULES[1]: "trade", pa.RULES[2]: "trade"}
 
 
-def _percent(value: float) -> str:
-    return "" if math.isnan(value) else f"{value:+.3%}"
+def _percent(value: float, digits: int = 3) -> str:
+    return "" if math.isnan(value) else f"{value:+.{digits}%}"
 
 
-def _interval(middle: float, half: float) -> str:
+def _interval(middle: float, half: float, digits: int = 3) -> str:
     if not math.isfinite(half):
-        return f"{_percent(middle)} (too few shifts)"
-    return f"{_percent(middle)} ({_percent(middle - half)} to {_percent(middle + half)})"
+        return f"{_percent(middle, digits)} (too few shifts)"
+    low, high = _percent(middle - half, digits), _percent(middle + half, digits)
+    return f"{_percent(middle, digits)} ({low} to {high})"
 
 
 def _name(period: pa.Period) -> str:
@@ -42,11 +43,15 @@ def answer_line(name: str, e: pa.Estimate, v: pa.Verdict) -> str:
         return f"- **{name}: yes** by the rule fixed in advance: {_percent(e.net)} per {UNIT[name]} after costs."
     if v.answer == "negative":
         return f"- **{name}: significantly worse than ordinary days**, also before costs ({_percent(e.gross)})."
-    start = f"- **{name}: no evidence** of an advantage after costs."
-    highest = e.net + e.half_width
-    if highest <= 0:
-        return f"{start} The whole 95% interval after costs lies below zero."
-    return f"{start} This does not prove that there is none: {_percent(highest)} per {UNIT[name]} is still possible."
+    least, year = DETECTABLE[name][1], "per fund and year"
+    below = e.net + e.half_width <= 0
+    return (
+        f"- **{name}: no evidence** of an advantage after costs. After costs {_interval(e.net, e.half_width)} "
+        f"per {UNIT[name]}, or {_interval(e.net * e.per_year, e.half_width * e.per_year, 1)} {year}. "
+        f"Smallest advantage after costs that the test finds with 80% probability: {least:.2%} per {UNIT[name]}, "
+        f"or {least * e.per_year:.1%} {year}. "
+        + ("The whole interval lies below zero." if below else "This does not prove that there is no advantage.")
+    )
 
 
 def period_rows(samples: dict[str, pa.Sample], periods: dict[str, pa.Period]) -> list[list[str]]:
@@ -106,6 +111,8 @@ def run(series: dict[str, pd.DataFrame], notes: dict[str, str]) -> str:
         "# Price action test: three rules on 25 funds",
         "",
         *(answer_line(name, main[name], verdicts[name]) for name in pa.RULES),
+        "",
+        "In brackets: 95% interval. Per fund and year: the result per trade times the trades of one fund in a year.",
         "",
         "This is a side question. A yes passes none of the three gates of the roadmap.",
         "",
