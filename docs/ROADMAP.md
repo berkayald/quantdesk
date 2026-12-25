@@ -30,7 +30,8 @@ after costs?** If the data shows no such link, that is the result and it is repo
 
 Three gates before any real money, in this order:
 
-1. The forecast is better than the market's own on data it has not seen.
+1. The forecast is better than the market's own on data it has not seen. **Not passed** (December 2026, first attempt):
+   [no evidence that HAR+VIX beats the adjusted VIX](results/forecast-test-1.md), p = 0.80.
 2. The trading rule earns money on data it has not seen, after real costs (recorded bid and ask, commissions).
 3. Paper trades confirm the probabilities the model predicts.
 
@@ -41,5 +42,5 @@ Three gates before any real money, in this order:
 | 1 Data | Daily prices (Yahoo, CSV); option chains from IBKR; VIX and CNDR history from Cboe | GDELT, Finnhub, FRED v0.5; LSEG v0.6 |
 | 2 Storage | Option chains in Parquet, read with DuckDB; recording with `quantdesk capture`, each contract until it expires | |
 | 3 Models | GARCH, HAR with and without the VIX, Monte Carlo, option scanner on model prices, theme rotation | IV surface and real prices v0.3; news sentiment v0.5 |
-| 4 Validation | Theme backtest with costs and a random-pick test; size and power tests for the variance ratio and event study; walk-forward forecast test with Diebold-Mariano (`quantdesk forecast-test`) | First result on real data and option backtest v0.4; news vs GARCH v0.6 |
+| 4 Validation | Theme backtest with costs and a random-pick test; size and power tests for the variance ratio and event study; walk-forward forecast test with Diebold-Mariano (`quantdesk forecast-test`), [first result: no](results/forecast-test-1.md) | Option backtest v0.4; news vs GARCH v0.6 |
 | 5 Outputs | Report, rotation, capture and forecast-test commands, first skill | Positions and Greeks v0.3; journal and `option-check` v0.4; daily brief and stop alerts v0.5 |

@@ -27,7 +27,9 @@
   models (raw VIX, adjusted VIX, HAR, GARCH, HAR+VIX) in a walk-forward test with an embargo of 21 days, QLIKE,
   Diebold-Mariano for overlapping forecasts, and a second question on the Cboe iron condor index CNDR. The rule for the
   answer, the data rules and the false alarms and power of the test are in `docs/FORECAST_TEST.md`, written before the
-  first run on real data. No result yet.
+  first run on real data.
+- First result of the forecast test, unchanged: no evidence that HAR+VIX beats the adjusted VIX (gain 0.7% of the QLIKE,
+  p = 0.80), and none that the gap predicts CNDR (p = 0.55). The first gate of the roadmap is not passed.
 
 ### Changed
 - Roadmap: a sharper central question, capped-loss strategies for v0.4 and three gates before real money.
